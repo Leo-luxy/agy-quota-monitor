@@ -1,0 +1,21 @@
+{
+  "name": "quota-monitor",
+  "displayName": "Quota Monitor",
+  "version": "1.2.0",
+  "description": "卡片式当前对话实时遥测与配额监控器：在右侧边栏直观展示上下文窗口占用百分比、前缀缓存命中率、端到端 Token 输出速度（毫秒级 Hook 测速）、各模型 5 小时/每周限额与倒计时，以及 Colab Compute Units 余额、耗速与 GPU/TPU 配额。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Leo-luxy",
+    "url": "https://github.com/Leo-luxy"
+  },
+  "homepage": "https://github.com/Leo-luxy/agy-quota-monitor",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Leo-luxy/agy-quota-monitor"
+  },
+  "suggestedPrompts": [
+    "在右侧边栏打开剩余额度与对话遥测面板",
+    "查看当前对话的上下文占用、缓存命中率与 Token 速度",
+    "查看当前各个模型的剩余额度和 Colab 计算单元"
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "name": "quota_card",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Subscription and model remaining quota card sidecar for Antigravity"
+}

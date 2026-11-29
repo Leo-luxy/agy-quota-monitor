@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>剩余额度 · Quota Monitor</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css?v=20261127_01">
+</head>
+<body>
+  <div class="container">
+    <!-- 顶部订阅套餐摘要卡 -->
+    <section class="plan-card" aria-label="订阅套餐概况">
+      <div class="plan-top">
+        <div class="plan-identity">
+          <span id="plan-badge" class="plan-badge">--</span>
+          <div class="user-meta">
+            <span id="user-name" class="user-name">加载中…</span>
+            <button id="user-email-btn" type="button" class="user-email" title="点击显示或隐藏邮箱"></button>
+          </div>
+        </div>
+        <div class="plan-actions">
+          <div class="segmented" role="group" aria-label="视图模式">
+            <button id="btn-view-summary" type="button" class="seg-btn active">限额概览</button>
+            <button id="btn-view-models" type="button" class="seg-btn">模型明细</button>
+          </div>
+          <button id="btn-help" type="button" class="icon-btn" title="查看官方额度计算说明" aria-expanded="false" aria-label="额度说明">?</button>
+          <button id="btn-refresh" type="button" class="icon-btn" title="立即刷新额度" aria-label="刷新">
+            <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7M13.5 2.5v2.7h-2.7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- 当前对话实时遥测大卡片（替换原顶部超小额度速览条） -->
+      <section id="telemetry-section" class="telemetry-section" aria-label="当前对话实时遥测"></section>
+
+      <div class="plan-sub">
+        <span class="sync-status">
+          <span id="live-dot" class="live-dot" aria-hidden="true"></span>
+          <span id="sync-text">正在读取额度…</span>
+        </span>
+        <span id="sync-hint" class="sync-hint">遥测 2s · 额度 15s</span>
+      </div>
+    </section>
+
+    <!-- 官方机制说明卡片（可展开） -->
+    <section id="help-card" class="help-card hidden" aria-label="配额计算机制说明">
+      <div class="help-title">官方额度计算规则说明</div>
+      <p id="help-text" class="help-text"></p>
+    </section>
+
+    <!-- 错误提示条 -->
+    <div id="error-box" class="error-box hidden" role="alert"></div>
+
+    <!-- 视图一：官方分组（区分 5 小时限额与每周限额） -->
+    <section id="summary-view" class="groups-stack" aria-label="官方限额分组"></section>
+
+    <!-- Google Colab 云端算力卡片（与限额概览同屏显示，独立异步加载） -->
+    <section id="colab-section" class="colab-section" aria-label="Google Colab 云端算力"></section>
+
+    <!-- 视图二：详细模型列表 -->
+    <section id="models-view" class="models-view hidden" aria-label="模型额度明细">
+      <div class="models-toolbar">
+        <span id="models-count-label" class="models-count-label"></span>
+        <button id="btn-group-mode" type="button" class="pill-btn active">合并思考档位</button>
+      </div>
+      <div id="models-grid" class="models-grid"></div>
+      <div id="disabled-section" class="disabled-section hidden">
+        <button id="btn-toggle-disabled" type="button" class="toggle-disabled-btn"></button>
+        <div id="disabled-grid" class="models-grid hidden"></div>
+      </div>
+    </section>
+  </div>
+
+  <script src="/app.js?v=20261127_01"></script>
+</body>
+</html>
