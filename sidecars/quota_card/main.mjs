@@ -78,7 +78,7 @@ const ACTIVITY_CACHE_TTL_MS = 10 * 1000;
 
 const colabCache = { data: null, fetchedAt: 0 };
 const colabEmailCache = { email: '', fetchedAt: 0 };
-const activityCache = { data: null, fetchedAt: 0 };
+const activityCache = new Map(); // cacheKey ('__current__' | 'YYYY-MM') -> { data, fetchedAt }
 let inflightColab = null;
 let cachedModelConfigs = [];
 let cachedModelConfigsAt = 0;
@@ -389,13 +389,24 @@ app.api(
   async (data) => {
     try {
       const force = data?.force === '1' || data?.force === 'true' || data?.force === true;
+      const rawMonth = typeof data?.month === 'string' ? data.month.trim() : '';
+      const month = /^\d{4}-\d{2}$/.test(rawMonth) ? rawMonth : '';
+      const cacheKey = month || '__current__';
       const now = Date.now();
-      if (!force && activityCache.data && now - activityCache.fetchedAt < ACTIVITY_CACHE_TTL_MS) {
-        return activityCache.data;
+      const cached = activityCache.get(cacheKey);
+      if (!force && cached && now - cached.fetchedAt < ACTIVITY_CACHE_TTL_MS) {
+        return cached.data;
       }
-      const summary = getActivitySummary({ now });
-      activityCache.data = summary;
-      activityCache.fetchedAt = now;
+      const summary = getActivitySummary({ now, month });
+      if (activityCache.has(cacheKey)) {
+        activityCache.delete(cacheKey);
+      }
+      activityCache.set(cacheKey, { data: summary, fetchedAt: now });
+      while (activityCache.size > 24) {
+        const oldest = activityCache.keys().next().value;
+        if (oldest === undefined) break;
+        activityCache.delete(oldest);
+      }
       return summary;
     } catch (err) {
       return new Response(

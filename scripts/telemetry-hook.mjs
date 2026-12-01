@@ -13,7 +13,12 @@ import {
   fstatSync,
   mkdirSync,
   openSync,
+  readFileSync,
   readSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -22,6 +27,7 @@ import { fileURLToPath } from 'node:url';
 const PLUGIN_DIR_NAME = basename(dirname(dirname(fileURLToPath(import.meta.url)))) || 'quota-monitor';
 const CONV_ID_RE = /^[0-9a-fA-F-]{8,64}$/;
 const TAIL_BYTES = 64 * 1024;
+const MAX_SNAPSHOT_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
 
 function readStdin() {
   return new Promise((resolve) => {
@@ -62,6 +68,10 @@ function readTranscriptTailSnapshot(transcriptPath) {
     lastStepType: null,
     lastPlannerStepIndex: null,
     lastPlannerHasToolCalls: null,
+    lastPlannerCreatedAt: null,
+    lastPlannerInputTokens: null,
+    lastPlannerCacheReadTokens: null,
+    lastPlannerCacheWriteTokens: null,
     lastPlannerOutputTokens: null,
   };
   if (!transcriptPath || typeof transcriptPath !== 'string' || !existsSync(transcriptPath)) {
@@ -92,6 +102,10 @@ function readTranscriptTailSnapshot(transcriptPath) {
     let lastStepType = null;
     let lastPlannerStepIndex = null;
     let lastPlannerHasToolCalls = null;
+    let lastPlannerCreatedAt = null;
+    let lastPlannerInputTokens = null;
+    let lastPlannerCacheReadTokens = null;
+    let lastPlannerCacheWriteTokens = null;
     let lastPlannerOutputTokens = null;
 
     for (let i = lines.length - 1; i >= 0; i--) {
@@ -113,8 +127,19 @@ function readTranscriptTailSnapshot(transcriptPath) {
       if (lastPlannerStepIndex === null && row.type === 'PLANNER_RESPONSE') {
         lastPlannerStepIndex = Number.isFinite(Number(row.step_index)) ? Number(row.step_index) : null;
         lastPlannerHasToolCalls = Array.isArray(row.tool_calls) && row.tool_calls.length > 0;
+        lastPlannerCreatedAt = typeof row.created_at === 'string' ? row.created_at : null;
+        lastPlannerInputTokens = Number.isFinite(Number(row.input_tokens))
+          ? Math.max(0, Number(row.input_tokens))
+          : null;
+        lastPlannerCacheReadTokens = Number.isFinite(Number(row.cache_read_tokens))
+          ? Math.max(0, Number(row.cache_read_tokens))
+          : null;
+        const rawCacheWrite = row.cache_creation_tokens ?? row.cache_creation_input_tokens;
+        lastPlannerCacheWriteTokens = Number.isFinite(Number(rawCacheWrite))
+          ? Math.max(0, Number(rawCacheWrite))
+          : null;
         lastPlannerOutputTokens = Number.isFinite(Number(row.output_tokens))
-          ? Number(row.output_tokens)
+          ? Math.max(0, Number(row.output_tokens))
           : null;
       }
 
@@ -128,6 +153,10 @@ function readTranscriptTailSnapshot(transcriptPath) {
       lastStepType,
       lastPlannerStepIndex,
       lastPlannerHasToolCalls,
+      lastPlannerCreatedAt,
+      lastPlannerInputTokens,
+      lastPlannerCacheReadTokens,
+      lastPlannerCacheWriteTokens,
       lastPlannerOutputTokens,
     };
   } catch {
@@ -138,6 +167,101 @@ function readTranscriptTailSnapshot(transcriptPath) {
         closeSync(fd);
       } catch {
         // 忽略关闭异常
+      }
+    }
+  }
+}
+
+function toLocalDateKey(ms) {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/**
+ * 与 telemetry.mjs 口径一致：按本地日期聚合 transcript 中的 PLANNER_RESPONSE Token 消耗。
+ */
+function parseTranscriptDaily(text) {
+  const byDate = Object.create(null);
+  for (const rawLine of String(text || '').split('\n')) {
+    const line = rawLine.trim();
+    if (!line || !line.includes('PLANNER_RESPONSE')) continue;
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!row || row.type !== 'PLANNER_RESPONSE' || typeof row.created_at !== 'string') continue;
+    const ms = Date.parse(row.created_at);
+    if (!Number.isFinite(ms)) continue;
+
+    const dateKey = toLocalDateKey(ms);
+    let bucket = byDate[dateKey];
+    if (!bucket) {
+      bucket = { uncachedIn: 0, cacheRead: 0, cacheWrite: 0, output: 0, steps: 0 };
+      byDate[dateKey] = bucket;
+    }
+
+    bucket.uncachedIn += Math.max(0, Number(row.input_tokens) || 0);
+    bucket.cacheRead += Math.max(0, Number(row.cache_read_tokens) || 0);
+    bucket.cacheWrite += Math.max(
+      0,
+      Number(row.cache_creation_tokens ?? row.cache_creation_input_tokens) || 0
+    );
+    bucket.output += Math.max(0, Number(row.output_tokens) || 0);
+    bucket.steps += 1;
+  }
+  return byDate;
+}
+
+/**
+ * 在 Stop 时为当前对话持久化每日汇总快照，避免删除工作区后丢失累计 Token 记录。
+ */
+function writeActivitySnapshot(transcriptPath, snapshotDir, convId, now) {
+  let tmpFile = '';
+  try {
+    if (!transcriptPath || typeof transcriptPath !== 'string' || !existsSync(transcriptPath)) return;
+    const st = statSync(transcriptPath);
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_SNAPSHOT_TRANSCRIPT_BYTES) return;
+
+    const snapshotFile = join(snapshotDir, `${convId}.json`);
+    if (existsSync(snapshotFile)) {
+      try {
+        const existing = JSON.parse(readFileSync(snapshotFile, 'utf-8'));
+        if (existing && existing.mtimeMs === st.mtimeMs && existing.size === st.size) {
+          return;
+        }
+      } catch {
+        // 快照损坏时覆盖重写
+      }
+    }
+
+    const text = readFileSync(transcriptPath, 'utf-8');
+    const byDate = parseTranscriptDaily(text);
+    if (Object.keys(byDate).length === 0) return;
+
+    mkdirSync(snapshotDir, { recursive: true });
+    tmpFile = `${snapshotFile}.${process.pid}.${now}.tmp`;
+    const payload = {
+      version: 1,
+      conversationId: convId,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      updatedAt: now,
+      byDate,
+    };
+    writeFileSync(tmpFile, JSON.stringify(payload), 'utf-8');
+    renameSync(tmpFile, snapshotFile);
+    tmpFile = '';
+  } catch {
+    if (tmpFile) {
+      try {
+        unlinkSync(tmpFile);
+      } catch {
+        // 忽略清理异常
       }
     }
   }
@@ -159,7 +283,9 @@ async function main() {
     if (!eventName) return;
 
     const appDataDir = resolveAppDataDir(payload);
-    const telemetryDir = join(appDataDir, 'sidecar_data', PLUGIN_DIR_NAME, 'quota_card', 'data', 'telemetry');
+    const dataDir = join(appDataDir, 'sidecar_data', PLUGIN_DIR_NAME, 'quota_card', 'data');
+    const telemetryDir = join(dataDir, 'telemetry');
+    const snapshotDir = join(dataDir, 'activity-snapshots');
     mkdirSync(telemetryDir, { recursive: true });
     const outFile = join(telemetryDir, `${convId}.jsonl`);
 
@@ -190,12 +316,16 @@ async function main() {
         executionNum: Number.isFinite(Number(payload.executionNum)) ? Number(payload.executionNum) : null,
         terminationReason: typeof payload.terminationReason === 'string' ? payload.terminationReason : '',
         fullyIdle: Boolean(payload.fullyIdle),
-        lastStepIndex: snap.lastStepIndex,
+        ...snap,
       };
     }
 
     if (record) {
       appendFileSync(outFile, `${JSON.stringify(record)}\n`, 'utf-8');
+    }
+
+    if (eventName === 'Stop') {
+      writeActivitySnapshot(payload.transcriptPath, snapshotDir, convId, now);
     }
   } catch {
     // 静默容错，绝不影响宿主 Agent 流程

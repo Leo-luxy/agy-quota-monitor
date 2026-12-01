@@ -1259,7 +1259,7 @@ body {
 
 .telemetry-activity-row {
   display: grid;
-  grid-template-columns: minmax(0, 3fr) minmax(118px, 1fr);
+  grid-template-columns: minmax(0, 3fr) minmax(128px, 1fr);
   gap: 8px;
   align-items: stretch;
 }
@@ -1303,6 +1303,69 @@ body {
   font-size: 10px;
   color: var(--muted-fg);
   white-space: nowrap;
+}
+
+.hm-head {
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+
+.hm-month-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.hm-nav-btn {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted-fg);
+  font-size: 12px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.hm-nav-btn:hover:not(:disabled) {
+  background: var(--muted-bg);
+  border-color: var(--border-col);
+  color: var(--fg);
+}
+
+.hm-nav-btn:disabled {
+  opacity: 0.28;
+  cursor: default;
+  pointer-events: none;
+}
+
+.hm-month-btn {
+  border: none;
+  background: transparent;
+  font: inherit;
+  font-weight: 600;
+  color: var(--fg);
+  white-space: nowrap;
+  padding: 0 2px;
+  border-radius: 4px;
+  cursor: default;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.hm-month-btn.is-history {
+  color: var(--accent-col);
+  cursor: pointer;
+}
+
+.hm-month-btn.is-history:hover {
+  background: var(--muted-bg);
 }
 
 .telemetry-chart-legend {

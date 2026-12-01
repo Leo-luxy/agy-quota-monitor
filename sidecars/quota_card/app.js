@@ -28,6 +28,8 @@
     activity: null,
     activityLoading: false,
     activityError: null,
+    selectedHeatmapMonth: '',
+    activityReqSeq: 0,
     view: localStorage.getItem('qm_view') || 'summary', // 'summary' | 'models'
     groupVariants: localStorage.getItem('qm_group_variants') !== '0',
     maskEmail: localStorage.getItem('qm_mask_email') === '1',
@@ -1203,6 +1205,11 @@
     return 4;
   }
 
+  function shiftMonthKey(year, month, delta) {
+    const d = new Date(year, month - 1 + delta, 1);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  }
+
   function renderMonthHeatmap(activity) {
     const cm = activity?.currentMonth;
     if (!cm) return '';
@@ -1210,6 +1217,30 @@
     const hasServerThresholds = Array.isArray(cm.levelThresholds) && cm.levelThresholds.length === 3;
     const thresholds = hasServerThresholds ? cm.levelThresholds : DEFAULT_HEATMAP_THRESHOLDS;
     const [b1, b2, b3] = thresholds.map(formatTierBound);
+
+    const nowDate = new Date();
+    const nowYear = nowDate.getFullYear();
+    const nowMonth = nowDate.getMonth() + 1;
+    const currentMonthKey =
+      cm.currentMonthKey || `${nowYear}-${String(nowMonth).padStart(2, '0')}`;
+    const viewYear = Number(cm.year) || nowYear;
+    const viewMonth = Number(cm.month) || nowMonth;
+    const monthKey = cm.monthKey || `${viewYear}-${String(viewMonth).padStart(2, '0')}`;
+    const isCurrentMonth =
+      typeof cm.isCurrentMonth === 'boolean' ? cm.isCurrentMonth : monthKey === currentMonthKey;
+    const canGoPrev =
+      typeof cm.canGoPrev === 'boolean' ? cm.canGoPrev : viewYear > 2020 || viewMonth > 1;
+    const canGoNext = typeof cm.canGoNext === 'boolean' ? cm.canGoNext : !isCurrentMonth;
+    const prevKey = cm.prevMonthKey || (canGoPrev ? shiftMonthKey(viewYear, viewMonth, -1) : '');
+    const nextKey = cm.nextMonthKey || (canGoNext ? shiftMonthKey(viewYear, viewMonth, 1) : '');
+    const monthLabel =
+      viewYear === nowYear ? `${viewMonth}月` : `${String(viewYear).slice(-2)}/${viewMonth}月`;
+    const monthTotal = Number.isFinite(Number(cm.totalTokens)) ? Number(cm.totalTokens) : null;
+    const monthTotalHint = monthTotal !== null ? ` · 累计 ${formatTokensShort(monthTotal)}` : '';
+    const monthBtnTitle = isCurrentMonth
+      ? `${viewYear}年${viewMonth}月（本月${monthTotalHint}）`
+      : `${viewYear}年${viewMonth}月${monthTotalHint}（点击回到本月）`;
+    const metaTip = `${viewYear}年${viewMonth}月活跃 ${cm.activeDays}/${cm.elapsedDays} 天${monthTotalHint}`;
 
     const spacers = Array.from({ length: cm.firstWeekdayMon0 || 0 }, () => '<span class="hm-spacer" aria-hidden="true"></span>').join('');
     const cells = (cm.days || [])
@@ -1230,14 +1261,18 @@
 
     return `
       <div class="telemetry-heatmap-card">
-        <div class="telemetry-chart-head">
-          <span class="telemetry-chart-title">${cm.month}月活跃</span>
-          <span class="telemetry-chart-meta">${cm.activeDays}/${cm.elapsedDays}天</span>
+        <div class="telemetry-chart-head hm-head">
+          <div class="hm-month-nav">
+            <button type="button" class="hm-nav-btn" data-hm-month="${esc(prevKey)}" ${canGoPrev ? '' : 'disabled'} title="${canGoPrev ? `上个月（${esc(prevKey)}）` : '已是最早月份'}" aria-label="上个月">&lsaquo;</button>
+            <button type="button" class="hm-month-btn${isCurrentMonth ? '' : ' is-history'}" data-hm-month="__current__" ${isCurrentMonth ? 'disabled' : ''} title="${esc(monthBtnTitle)}">${esc(monthLabel)}</button>
+            <button type="button" class="hm-nav-btn" data-hm-month="${esc(nextKey)}" ${canGoNext ? '' : 'disabled'} title="${canGoNext ? `下个月（${esc(nextKey)}）` : '已是最新月份'}" aria-label="下个月">&rsaquo;</button>
+          </div>
+          <span class="telemetry-chart-meta" title="${esc(metaTip)}">${cm.activeDays}/${cm.elapsedDays}天</span>
         </div>
         <div class="telemetry-weekdays" aria-hidden="true">
           <span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span>
         </div>
-        <div class="telemetry-heatmap-grid" aria-label="${cm.month}月开发热力图">
+        <div class="telemetry-heatmap-grid" aria-label="${viewYear}年${viewMonth}月开发热力图">
           ${spacers}${cells}
         </div>
         <div class="hm-legend-row" aria-label="活跃度阶梯图例">
@@ -1265,6 +1300,7 @@
       tErr: STATE.telemetryError || null,
       tLoading: !!(STATE.telemetryLoading && !t),
       aErr: STATE.activityError || null,
+      selectedMonth: STATE.selectedHeatmapMonth || null,
       convId: t?.conversationId || null,
       resolvedBy: t?.resolvedBy || null,
       empty: !!t?.empty,
@@ -1289,8 +1325,13 @@
         ? {
             total: a.last15TotalTokens ?? null,
             max: a.last15MaxTokens ?? null,
+            year: a.currentMonth?.year ?? null,
+            month: a.currentMonth?.month ?? null,
             activeDays: a.currentMonth?.activeDays ?? null,
+            elapsedDays: a.currentMonth?.elapsedDays ?? null,
             todayDay: a.currentMonth?.todayDay ?? null,
+            maxDayTokens: a.currentMonth?.maxDayTokens ?? null,
+            totalMonthTokens: a.currentMonth?.totalTokens ?? null,
             todayTokens: a.last15Days?.[14]?.totalTokens ?? null,
             levelThresholds: a.currentMonth?.levelThresholds ?? null,
           }
@@ -1624,11 +1665,18 @@
       }
       detail.appendChild(sumGrid);
 
-      // 左 3/4 近 15 天 Token 消耗 + 右 1/4 本月开发热力图
+      // 左 3/4 近 15 天 Token 消耗 + 右 1/4 月度开发热力图
       const activityRow = document.createElement('div');
       activityRow.className = 'telemetry-activity-row';
       if (STATE.activity?.ok) {
         activityRow.innerHTML = `${renderDailyTokenChart(STATE.activity)}${renderMonthHeatmap(STATE.activity)}`;
+        activityRow.addEventListener('click', (e) => {
+          const btn = e.target instanceof Element ? e.target.closest('button[data-hm-month]') : null;
+          if (!btn || btn.disabled) return;
+          const target = btn.getAttribute('data-hm-month') || '';
+          if (!target) return;
+          selectHeatmapMonth(target);
+        });
       } else if (STATE.activityError) {
         const emptyBox = document.createElement('div');
         emptyBox.className = 'telemetry-activity-empty';
@@ -1879,14 +1927,28 @@
     }
   }
 
-  async function refreshActivity(force = false) {
-    if (!STATE.telemetryExpanded && !force) return;
-    if (STATE.activityLoading) return;
+  function selectHeatmapMonth(target) {
+    const curKey = STATE.activity?.currentMonth?.currentMonthKey || '';
+    const nextMonth = !target || target === '__current__' || target === curKey ? '' : target;
+    if (nextMonth === STATE.selectedHeatmapMonth) return;
+    STATE.selectedHeatmapMonth = nextMonth;
+    refreshActivity(false, { supersede: true });
+  }
+
+  async function refreshActivity(force = false, { supersede = false } = {}) {
+    if (!STATE.telemetryExpanded && !force && !supersede) return;
+    if (!supersede && STATE.activityLoading) return;
+    const reqSeq = ++STATE.activityReqSeq;
     STATE.activityLoading = true;
     try {
-      const url = force ? '/api/telemetry/activity?force=1' : '/api/telemetry/activity';
+      const params = new URLSearchParams();
+      if (force) params.set('force', '1');
+      if (STATE.selectedHeatmapMonth) params.set('month', STATE.selectedHeatmapMonth);
+      const qs = params.toString();
+      const url = qs ? `/api/telemetry/activity?${qs}` : '/api/telemetry/activity';
       const res = await apiFetch(url, { method: 'GET' });
       const json = await res.json();
+      if (reqSeq !== STATE.activityReqSeq) return;
       if (!res.ok || json.ok === false) {
         throw new Error(json.error || `HTTP ${res.status}`);
       }
@@ -1894,10 +1956,13 @@
       STATE.activityError = null;
       if (STATE.telemetryExpanded) renderTelemetryCard();
     } catch (err) {
+      if (reqSeq !== STATE.activityReqSeq) return;
       STATE.activityError = err.message || '请求失败';
       if (STATE.telemetryExpanded) renderTelemetryCard();
     } finally {
-      STATE.activityLoading = false;
+      if (reqSeq === STATE.activityReqSeq) {
+        STATE.activityLoading = false;
+      }
     }
   }
 

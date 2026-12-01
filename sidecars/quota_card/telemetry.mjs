@@ -6,7 +6,16 @@
  * - 上下文窗口占用百分比（结合 Language Server 模型配置与内置窗口上限映射）
  * - 端到端 Token 输出速度（优先采用 Pre/PostInvocation 毫秒级 Hook，历史步骤回退日志时间戳估算）
  */
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -142,6 +151,8 @@ export function resolveAppPaths({ dataDir, appDataDir } = {}) {
     brainDir: join(resolvedAppData, 'brain'),
     dataDir: resolvedDataDir,
     telemetryDir: join(resolvedDataDir, 'telemetry'),
+    activitySnapshotsDir: join(resolvedDataDir, 'activity-snapshots'),
+    activityLedgerPath: join(resolvedDataDir, 'activity-ledger.json'),
   };
 }
 
@@ -810,7 +821,44 @@ export function computeHeatmapLevel(totalTokens, steps = 0, thresholds = HEATMAP
   return 4;
 }
 
+const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MONTH_KEY_RE = /^(\d{4})-(\d{2})$/;
+const MIN_HEATMAP_YEAR = 2020;
+const LEDGER_VERSION = 1;
+const SNAPSHOT_FILE_RE = /^([0-9a-fA-F-]{8,64})\.json$/;
+const TIMING_FILE_RE = /^([0-9a-fA-F-]{8,64})\.jsonl$/;
+
 const dailyFileCache = new Map(); // filePath -> { key: `${mtimeMs}:${size}`, byDate: Record<string, object> }
+const timingDailyFileCache = new Map(); // filePath -> { key: `${mtimeMs}:${size}`, byDate: Record<string, object> }
+const ledgerCache = new Map(); // ledgerPath -> { mtimeMs, size, data }
+
+function formatMonthKey(year, month) {
+  return `${year}-${String(month).padStart(2, '0')}`;
+}
+
+function shiftMonth(year, month, delta) {
+  const d = new Date(year, month - 1 + delta, 1);
+  return { year: d.getFullYear(), month: d.getMonth() + 1 };
+}
+
+function resolveTargetMonth(monthParam, nowYear, nowMonth) {
+  const raw = typeof monthParam === 'string' ? monthParam.trim() : '';
+  const m = raw.match(MONTH_KEY_RE);
+  if (!m) return { year: nowYear, month: nowMonth };
+
+  const y = Number(m[1]);
+  const mon = Number(m[2]);
+  if (!Number.isInteger(y) || !Number.isInteger(mon) || mon < 1 || mon > 12) {
+    return { year: nowYear, month: nowMonth };
+  }
+  if (y > nowYear || (y === nowYear && mon > nowMonth)) {
+    return { year: nowYear, month: nowMonth };
+  }
+  if (y < MIN_HEATMAP_YEAR) {
+    return { year: MIN_HEATMAP_YEAR, month: 1 };
+  }
+  return { year: y, month: mon };
+}
 
 function toLocalDateKey(msOrDate) {
   const d = msOrDate instanceof Date ? msOrDate : new Date(msOrDate);
@@ -818,6 +866,177 @@ function toLocalDateKey(msOrDate) {
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
+}
+
+function normalizeDailyBucket(b) {
+  const num = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  return {
+    uncachedIn: num(b?.uncachedIn),
+    cacheRead: num(b?.cacheRead),
+    cacheWrite: num(b?.cacheWrite),
+    output: num(b?.output),
+    steps: num(b?.steps),
+  };
+}
+
+function normalizeByDate(raw) {
+  const clean = Object.create(null);
+  if (!raw || typeof raw !== 'object') return clean;
+  for (const [dateKey, bucket] of Object.entries(raw)) {
+    if (!DATE_KEY_RE.test(dateKey) || !bucket || typeof bucket !== 'object') continue;
+    const norm = normalizeDailyBucket(bucket);
+    if (
+      norm.uncachedIn === 0 &&
+      norm.cacheRead === 0 &&
+      norm.cacheWrite === 0 &&
+      norm.output === 0 &&
+      norm.steps === 0
+    ) {
+      continue;
+    }
+    clean[dateKey] = norm;
+  }
+  return clean;
+}
+
+function summarizeByDate(byDate) {
+  let totalSteps = 0;
+  let totalTokens = 0;
+  if (!byDate || typeof byDate !== 'object') {
+    return { totalSteps, totalTokens };
+  }
+  for (const b of Object.values(byDate)) {
+    totalSteps += b.steps || 0;
+    totalTokens += (b.uncachedIn || 0) + (b.cacheRead || 0) + (b.cacheWrite || 0) + (b.output || 0);
+  }
+  return { totalSteps, totalTokens };
+}
+
+function byDateEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    const ba = a[k];
+    const bb = b[k];
+    if (!bb) return false;
+    if (
+      ba.uncachedIn !== bb.uncachedIn ||
+      ba.cacheRead !== bb.cacheRead ||
+      ba.cacheWrite !== bb.cacheWrite ||
+      ba.output !== bb.output ||
+      ba.steps !== bb.steps
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function createEmptyLedger() {
+  return {
+    version: LEDGER_VERSION,
+    updatedAt: 0,
+    conversations: Object.create(null),
+  };
+}
+
+function cloneLedger(ledger) {
+  const conversations = Object.create(null);
+  for (const [convId, entry] of Object.entries(ledger.conversations || {})) {
+    conversations[convId] = entry;
+  }
+  return {
+    version: ledger.version || LEDGER_VERSION,
+    updatedAt: ledger.updatedAt || 0,
+    conversations,
+  };
+}
+
+function loadActivityLedger(ledgerPath) {
+  if (!ledgerPath || !existsSync(ledgerPath)) {
+    return createEmptyLedger();
+  }
+  let st;
+  try {
+    st = statSync(ledgerPath);
+    if (!st.isFile()) return createEmptyLedger();
+  } catch {
+    return createEmptyLedger();
+  }
+
+  const cached = ledgerCache.get(ledgerPath);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return cloneLedger(cached.data);
+  }
+
+  try {
+    const parsed = JSON.parse(readFileSync(ledgerPath, 'utf-8'));
+    if (!parsed || typeof parsed !== 'object') return createEmptyLedger();
+    const ledger = createEmptyLedger();
+    ledger.version = Number.isFinite(Number(parsed.version)) ? Number(parsed.version) : LEDGER_VERSION;
+    ledger.updatedAt = Number.isFinite(Number(parsed.updatedAt)) ? Number(parsed.updatedAt) : 0;
+
+    if (parsed.conversations && typeof parsed.conversations === 'object') {
+      for (const [convId, entry] of Object.entries(parsed.conversations)) {
+        if (!CONV_ID_RE.test(convId) || !entry || typeof entry !== 'object') continue;
+        const byDate = normalizeByDate(entry.byDate);
+        if (Object.keys(byDate).length === 0) continue;
+        const source =
+          entry.source === 'transcript' || entry.source === 'snapshot' || entry.source === 'hook'
+            ? entry.source
+            : 'transcript';
+        ledger.conversations[convId] = {
+          source,
+          mtimeMs: Number.isFinite(Number(entry.mtimeMs)) ? Number(entry.mtimeMs) : 0,
+          size: Number.isFinite(Number(entry.size)) ? Number(entry.size) : 0,
+          updatedAt: Number.isFinite(Number(entry.updatedAt)) ? Number(entry.updatedAt) : 0,
+          byDate,
+        };
+      }
+    }
+
+    ledgerCache.set(ledgerPath, { mtimeMs: st.mtimeMs, size: st.size, data: ledger });
+    return cloneLedger(ledger);
+  } catch {
+    return createEmptyLedger();
+  }
+}
+
+function saveActivityLedger(ledgerPath, ledger) {
+  let tmpFile = '';
+  try {
+    mkdirSync(dirname(ledgerPath), { recursive: true });
+    tmpFile = `${ledgerPath}.${process.pid}.${Date.now()}.tmp`;
+    const serializable = {
+      version: ledger.version || LEDGER_VERSION,
+      updatedAt: ledger.updatedAt || Date.now(),
+      conversations: ledger.conversations,
+    };
+    writeFileSync(tmpFile, JSON.stringify(serializable), 'utf-8');
+    renameSync(tmpFile, ledgerPath);
+    tmpFile = '';
+
+    const st = statSync(ledgerPath);
+    ledgerCache.set(ledgerPath, {
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      data: cloneLedger(serializable),
+    });
+  } catch {
+    if (tmpFile) {
+      try {
+        unlinkSync(tmpFile);
+      } catch {
+        // 忽略清理异常
+      }
+    }
+  }
 }
 
 function parseTranscriptDaily(text) {
@@ -854,6 +1073,63 @@ function parseTranscriptDaily(text) {
   return byDate;
 }
 
+/**
+ * 解析 Hook 计时 JSONL 中记录的 PLANNER_RESPONSE Token 数据（按 stepIndex 去重，用于兜底恢复已删对话）。
+ */
+export function parseTimingDaily(text) {
+  const byDate = Object.create(null);
+  const seenSteps = new Set();
+
+  for (const rawLine of String(text || '').split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let ev;
+    try {
+      ev = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!ev || typeof ev !== 'object') continue;
+    if (ev.event !== 'post' && ev.event !== 'stop') continue;
+
+    const stepIndex = Number(ev.lastPlannerStepIndex);
+    if (!Number.isFinite(stepIndex) || seenSteps.has(stepIndex)) continue;
+
+    const tokenFields = [
+      ev.lastPlannerInputTokens,
+      ev.lastPlannerCacheReadTokens,
+      ev.lastPlannerCacheWriteTokens,
+      ev.lastPlannerOutputTokens,
+    ];
+    const hasAnyToken = tokenFields.some((v) => v !== null && v !== undefined && Number.isFinite(Number(v)));
+    if (!hasAnyToken) continue;
+
+    let ms = typeof ev.lastPlannerCreatedAt === 'string' ? Date.parse(ev.lastPlannerCreatedAt) : NaN;
+    if (!Number.isFinite(ms)) {
+      ms = Number(ev.ts);
+    }
+    if (!Number.isFinite(ms)) continue;
+
+    seenSteps.add(stepIndex);
+
+    const num = (v) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0);
+    const dateKey = toLocalDateKey(ms);
+    let bucket = byDate[dateKey];
+    if (!bucket) {
+      bucket = { uncachedIn: 0, cacheRead: 0, cacheWrite: 0, output: 0, steps: 0 };
+      byDate[dateKey] = bucket;
+    }
+
+    bucket.uncachedIn += num(ev.lastPlannerInputTokens);
+    bucket.cacheRead += num(ev.lastPlannerCacheReadTokens);
+    bucket.cacheWrite += num(ev.lastPlannerCacheWriteTokens);
+    bucket.output += num(ev.lastPlannerOutputTokens);
+    bucket.steps += 1;
+  }
+
+  return byDate;
+}
+
 function readDailyCached(filePath, st) {
   const key = `${st.mtimeMs}:${st.size}`;
   const hit = dailyFileCache.get(filePath);
@@ -875,28 +1151,55 @@ function readDailyCached(filePath, st) {
   return byDate;
 }
 
+function readTimingDailyCached(filePath, st) {
+  const key = `${st.mtimeMs}:${st.size}`;
+  const hit = timingDailyFileCache.get(filePath);
+  if (hit && hit.key === key) {
+    return hit.byDate;
+  }
+  let text = '';
+  try {
+    text = readFileSync(filePath, 'utf-8');
+  } catch {
+    return null;
+  }
+  const byDate = parseTimingDaily(text);
+  timingDailyFileCache.set(filePath, { key, byDate });
+  if (timingDailyFileCache.size > 128) {
+    const oldest = timingDailyFileCache.keys().next().value;
+    if (oldest !== undefined) timingDailyFileCache.delete(oldest);
+  }
+  return byDate;
+}
+
 /**
- * 汇总本地所有对话日志，返回近 15 天每日 Token 消耗与本月开发活跃热力图数据。
+ * 汇总本地对话日志与持久化账本，返回近 15 天每日 Token 消耗与指定月份（默认本月）开发活跃热力图数据。
  */
 export function getActivitySummary({
   dataDir,
   appDataDir,
   now = Date.now(),
+  month = '',
 } = {}) {
   const paths = resolveAppPaths({ dataDir, appDataDir });
   const nowDate = new Date(now);
-  const year = nowDate.getFullYear();
-  const month = nowDate.getMonth() + 1;
+  const nowYear = nowDate.getFullYear();
+  const nowMonth = nowDate.getMonth() + 1;
   const todayDay = nowDate.getDate();
   const todayKey = toLocalDateKey(nowDate);
 
-  const monthStartMs = new Date(year, month - 1, 1).getTime();
-  const fifteenStartMs = new Date(year, month - 1, todayDay - 14).getTime();
-  const scanCutoffMs = Math.min(monthStartMs, fifteenStartMs) - 2 * 86_400_000;
+  const { year: viewYear, month: viewMonth } = resolveTargetMonth(month, nowYear, nowMonth);
 
-  const dailyTotals = Object.create(null);
-  const convSets = Object.create(null);
+  const monthStartMs = new Date(nowYear, nowMonth - 1, 1).getTime();
+  const fifteenStartMs = new Date(nowYear, nowMonth - 1, todayDay - 14).getTime();
+  const viewMonthStartMs = new Date(viewYear, viewMonth - 1, 1).getTime();
+  const scanCutoffMs = Math.min(monthStartMs, fifteenStartMs, viewMonthStartMs) - 2 * 86_400_000;
 
+  const ledger = loadActivityLedger(paths.activityLedgerPath);
+  let dirty = false;
+  const liveConvIds = new Set();
+
+  // 第 1 层（权威源）：扫描活跃 brain/<convId>/transcript.jsonl 并增量更新账本
   if (existsSync(paths.brainDir)) {
     let dirs = [];
     try {
@@ -907,46 +1210,226 @@ export function getActivitySummary({
 
     for (const ent of dirs) {
       if (!ent.isDirectory() || !CONV_ID_RE.test(ent.name)) continue;
-      const tp = join(paths.brainDir, ent.name, '.system_generated', 'logs', 'transcript.jsonl');
+      const convId = ent.name;
+      const tp = join(paths.brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
       if (!existsSync(tp)) continue;
       let st;
       try {
         st = statSync(tp);
-        if (!st.isFile() || st.mtimeMs < scanCutoffMs) continue;
+        if (!st.isFile()) continue;
       } catch {
         continue;
       }
 
-      const byDate = readDailyCached(tp, st);
-      if (!byDate) continue;
+      liveConvIds.add(convId);
+      const existing = ledger.conversations[convId];
+      if (
+        existing?.source === 'transcript' &&
+        existing.mtimeMs === st.mtimeMs &&
+        existing.size === st.size
+      ) {
+        continue;
+      }
+      if (!existing && st.mtimeMs < scanCutoffMs) continue;
 
-      for (const [dateKey, b] of Object.entries(byDate)) {
-        let agg = dailyTotals[dateKey];
-        if (!agg) {
-          agg = { uncachedIn: 0, cacheRead: 0, cacheWrite: 0, output: 0, steps: 0 };
-          dailyTotals[dateKey] = agg;
-        }
-        agg.uncachedIn += b.uncachedIn;
-        agg.cacheRead += b.cacheRead;
-        agg.cacheWrite += b.cacheWrite;
-        agg.output += b.output;
-        agg.steps += b.steps;
+      const rawByDate = readDailyCached(tp, st);
+      if (!rawByDate) continue;
+      const byDate = normalizeByDate(rawByDate);
+      if (Object.keys(byDate).length === 0) continue;
 
-        if (b.steps > 0) {
-          if (!convSets[dateKey]) convSets[dateKey] = new Set();
-          convSets[dateKey].add(ent.name);
-        }
+      if (
+        !existing ||
+        existing.source !== 'transcript' ||
+        existing.mtimeMs !== st.mtimeMs ||
+        existing.size !== st.size ||
+        !byDateEqual(existing.byDate, byDate)
+      ) {
+        ledger.conversations[convId] = {
+          source: 'transcript',
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          updatedAt: now,
+          byDate,
+        };
+        dirty = true;
       }
     }
   }
 
-  // 构建近 15 天序列
+  // 第 2 层（Stop 全量快照）：恢复或升级未在面板扫描前就被删除的对话记录
+  if (existsSync(paths.activitySnapshotsDir)) {
+    let snapFiles = [];
+    try {
+      snapFiles = readdirSync(paths.activitySnapshotsDir, { withFileTypes: true });
+    } catch {
+      snapFiles = [];
+    }
+
+    for (const ent of snapFiles) {
+      if (!ent.isFile()) continue;
+      const m = ent.name.match(SNAPSHOT_FILE_RE);
+      if (!m) continue;
+      const convId = m[1];
+      const existing = ledger.conversations[convId];
+      if (liveConvIds.has(convId) && existing?.source === 'transcript') continue;
+
+      const snapPath = join(paths.activitySnapshotsDir, ent.name);
+      let st;
+      try {
+        st = statSync(snapPath);
+        if (!st.isFile()) continue;
+      } catch {
+        continue;
+      }
+
+      if (
+        existing?.source === 'snapshot' &&
+        existing.mtimeMs === st.mtimeMs &&
+        existing.size === st.size
+      ) {
+        continue;
+      }
+      if (!existing && st.mtimeMs < scanCutoffMs) continue;
+
+      let parsed;
+      try {
+        parsed = JSON.parse(readFileSync(snapPath, 'utf-8'));
+      } catch {
+        continue;
+      }
+      const byDate = normalizeByDate(parsed?.byDate);
+      if (Object.keys(byDate).length === 0) continue;
+
+      const snapSummary = summarizeByDate(byDate);
+      let shouldWrite = false;
+      if (!existing || existing.source === 'hook') {
+        shouldWrite = true;
+      } else {
+        const existSummary = summarizeByDate(existing.byDate);
+        if (existing.source === 'transcript') {
+          shouldWrite =
+            snapSummary.totalSteps > existSummary.totalSteps ||
+            (snapSummary.totalSteps === existSummary.totalSteps &&
+              snapSummary.totalTokens > existSummary.totalTokens);
+        } else if (existing.source === 'snapshot') {
+          shouldWrite =
+            snapSummary.totalSteps > existSummary.totalSteps ||
+            (snapSummary.totalSteps === existSummary.totalSteps &&
+              snapSummary.totalTokens > existSummary.totalTokens) ||
+            (st.mtimeMs > (existing.mtimeMs || 0) &&
+              snapSummary.totalSteps >= existSummary.totalSteps &&
+              snapSummary.totalTokens >= existSummary.totalTokens);
+        }
+      }
+
+      if (shouldWrite) {
+        ledger.conversations[convId] = {
+          source: 'snapshot',
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          updatedAt: now,
+          byDate,
+        };
+        dirty = true;
+      }
+    }
+  }
+
+  // 第 3 层（Hook 逐轮兜底）：恢复未触发 Stop 就异常中断并被删除的对话记录
+  if (existsSync(paths.telemetryDir)) {
+    let timingFiles = [];
+    try {
+      timingFiles = readdirSync(paths.telemetryDir, { withFileTypes: true });
+    } catch {
+      timingFiles = [];
+    }
+
+    for (const ent of timingFiles) {
+      if (!ent.isFile()) continue;
+      const m = ent.name.match(TIMING_FILE_RE);
+      if (!m) continue;
+      const convId = m[1];
+      if (liveConvIds.has(convId)) continue;
+
+      const existing = ledger.conversations[convId];
+      if (existing && (existing.source === 'transcript' || existing.source === 'snapshot')) {
+        continue;
+      }
+
+      const timingPath = join(paths.telemetryDir, ent.name);
+      let st;
+      try {
+        st = statSync(timingPath);
+        if (!st.isFile()) continue;
+      } catch {
+        continue;
+      }
+
+      if (existing?.source === 'hook' && existing.mtimeMs === st.mtimeMs && existing.size === st.size) {
+        continue;
+      }
+      if (!existing && st.mtimeMs < scanCutoffMs) continue;
+
+      const rawByDate = readTimingDailyCached(timingPath, st);
+      if (!rawByDate) continue;
+      const byDate = normalizeByDate(rawByDate);
+      if (Object.keys(byDate).length === 0) continue;
+
+      if (
+        !existing ||
+        existing.source !== 'hook' ||
+        existing.mtimeMs !== st.mtimeMs ||
+        existing.size !== st.size ||
+        !byDateEqual(existing.byDate, byDate)
+      ) {
+        ledger.conversations[convId] = {
+          source: 'hook',
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          updatedAt: now,
+          byDate,
+        };
+        dirty = true;
+      }
+    }
+  }
+
+  if (dirty) {
+    ledger.updatedAt = now;
+    saveActivityLedger(paths.activityLedgerPath, ledger);
+  }
+
+  const dailyTotals = Object.create(null);
+  const convSets = Object.create(null);
+
+  for (const [convId, entry] of Object.entries(ledger.conversations)) {
+    if (!entry?.byDate) continue;
+    for (const [dateKey, b] of Object.entries(entry.byDate)) {
+      let agg = dailyTotals[dateKey];
+      if (!agg) {
+        agg = { uncachedIn: 0, cacheRead: 0, cacheWrite: 0, output: 0, steps: 0 };
+        dailyTotals[dateKey] = agg;
+      }
+      agg.uncachedIn += b.uncachedIn;
+      agg.cacheRead += b.cacheRead;
+      agg.cacheWrite += b.cacheWrite;
+      agg.output += b.output;
+      agg.steps += b.steps;
+
+      if (b.steps > 0) {
+        if (!convSets[dateKey]) convSets[dateKey] = new Set();
+        convSets[dateKey].add(convId);
+      }
+    }
+  }
+
+  // 构建近 15 天序列（始终以真实当前日期为基准）
   const last15Days = [];
   let last15TotalTokens = 0;
   let last15MaxTokens = 0;
 
   for (let offset = 14; offset >= 0; offset--) {
-    const d = new Date(year, month - 1, todayDay - offset);
+    const d = new Date(nowYear, nowMonth - 1, todayDay - offset);
     const dateKey = toLocalDateKey(d);
     const shortLabel = `${d.getMonth() + 1}/${d.getDate()}`;
     const b = dailyTotals[dateKey] || { uncachedIn: 0, cacheRead: 0, cacheWrite: 0, output: 0, steps: 0 };
@@ -972,27 +1455,31 @@ export function getActivitySummary({
     });
   }
 
-  // 构建本月密集热力图数据（周一=0 ~ 周日=6）
-  const daysInMonth = new Date(year, month, 0).getDate();
-  const firstWeekdayMon0 = (new Date(year, month - 1, 1).getDay() + 6) % 7;
+  // 构建指定月份密集热力图数据（周一=0 ~ 周日=6）
+  const isCurrentMonth = viewYear === nowYear && viewMonth === nowMonth;
+  const daysInMonth = new Date(viewYear, viewMonth, 0).getDate();
+  const firstWeekdayMon0 = (new Date(viewYear, viewMonth - 1, 1).getDay() + 6) % 7;
+  const elapsedDays = isCurrentMonth ? todayDay : daysInMonth;
 
   let maxDayTokens = 0;
+  let totalMonthTokens = 0;
   const rawMonthDays = [];
   for (let day = 1; day <= daysInMonth; day++) {
-    const d = new Date(year, month - 1, day);
+    const d = new Date(viewYear, viewMonth - 1, day);
     const dateKey = toLocalDateKey(d);
     const b = dailyTotals[dateKey] || { uncachedIn: 0, cacheRead: 0, cacheWrite: 0, output: 0, steps: 0 };
     const totalTokens = b.uncachedIn + b.cacheRead + b.cacheWrite + b.output;
     const conversations = convSets[dateKey] ? convSets[dateKey].size : 0;
     if (totalTokens > maxDayTokens) maxDayTokens = totalTokens;
+    totalMonthTokens += totalTokens;
     rawMonthDays.push({
       day,
       date: dateKey,
       totalTokens,
       steps: b.steps,
       conversations,
-      isToday: day === todayDay,
-      isFuture: day > todayDay,
+      isToday: dateKey === todayKey,
+      isFuture: isCurrentMonth && day > todayDay,
     });
   }
 
@@ -1003,20 +1490,33 @@ export function getActivitySummary({
     return { ...item, level };
   });
 
+  const canGoPrev = viewYear > MIN_HEATMAP_YEAR || viewMonth > 1;
+  const canGoNext = !isCurrentMonth;
+  const prevTarget = canGoPrev ? shiftMonth(viewYear, viewMonth, -1) : null;
+  const nextTarget = canGoNext ? shiftMonth(viewYear, viewMonth, 1) : null;
+
   return {
     ok: true,
     last15Days,
     last15TotalTokens,
     last15MaxTokens,
     currentMonth: {
-      year,
-      month,
+      year: viewYear,
+      month: viewMonth,
+      monthKey: formatMonthKey(viewYear, viewMonth),
+      currentMonthKey: formatMonthKey(nowYear, nowMonth),
+      isCurrentMonth,
+      canGoPrev,
+      canGoNext,
+      prevMonthKey: prevTarget ? formatMonthKey(prevTarget.year, prevTarget.month) : null,
+      nextMonthKey: nextTarget ? formatMonthKey(nextTarget.year, nextTarget.month) : null,
       daysInMonth,
       firstWeekdayMon0,
-      todayDay,
+      todayDay: isCurrentMonth ? todayDay : null,
       activeDays,
-      elapsedDays: todayDay,
+      elapsedDays,
       maxDayTokens,
+      totalTokens: totalMonthTokens,
       levelThresholds: [...HEATMAP_LEVEL_THRESHOLDS],
       days,
     },
