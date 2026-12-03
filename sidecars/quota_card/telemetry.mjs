@@ -1144,7 +1144,7 @@ function readDailyCached(filePath, st) {
   }
   const byDate = parseTranscriptDaily(text);
   dailyFileCache.set(filePath, { key, byDate });
-  if (dailyFileCache.size > 128) {
+  if (dailyFileCache.size > 256) {
     const oldest = dailyFileCache.keys().next().value;
     if (oldest !== undefined) dailyFileCache.delete(oldest);
   }
@@ -1165,11 +1165,59 @@ function readTimingDailyCached(filePath, st) {
   }
   const byDate = parseTimingDaily(text);
   timingDailyFileCache.set(filePath, { key, byDate });
-  if (timingDailyFileCache.size > 128) {
+  if (timingDailyFileCache.size > 256) {
     const oldest = timingDailyFileCache.keys().next().value;
     if (oldest !== undefined) timingDailyFileCache.delete(oldest);
   }
   return byDate;
+}
+
+/**
+ * 将 Hook 逐轮统计单调安全地合并进已有的 transcript/snapshot 按日汇总中：
+ * - 新增日期（例如跨天继续对话但未触发 Stop 即删除）直接补齐；
+ * - 已有日期仅在所有 Token 分量均不回退且步数或总 Token 严格增加时才升级，防止旧版缺字段 Hook 覆盖完整数据。
+ */
+export function mergeHookIntoByDate(existingByDate, hookByDate) {
+  const merged = Object.create(null);
+  if (existingByDate && typeof existingByDate === 'object') {
+    for (const [dateKey, b] of Object.entries(existingByDate)) {
+      if (!b || typeof b !== 'object') continue;
+      merged[dateKey] = { ...b };
+    }
+  }
+
+  let changed = false;
+  if (!hookByDate || typeof hookByDate !== 'object') {
+    return { merged, changed };
+  }
+
+  for (const [dateKey, hb] of Object.entries(hookByDate)) {
+    if (!hb || typeof hb !== 'object') continue;
+    const eb = merged[dateKey];
+    if (!eb) {
+      merged[dateKey] = { ...hb };
+      changed = true;
+      continue;
+    }
+
+    const noRegression =
+      hb.uncachedIn >= eb.uncachedIn &&
+      hb.cacheRead >= eb.cacheRead &&
+      hb.cacheWrite >= eb.cacheWrite &&
+      hb.output >= eb.output;
+    if (!noRegression) continue;
+
+    const hbTotal = hb.uncachedIn + hb.cacheRead + hb.cacheWrite + hb.output;
+    const ebTotal = eb.uncachedIn + eb.cacheRead + eb.cacheWrite + eb.output;
+    const hasIncrement = hb.steps > eb.steps || (hb.steps === eb.steps && hbTotal > ebTotal);
+
+    if (hasIncrement) {
+      merged[dateKey] = { ...hb };
+      changed = true;
+    }
+  }
+
+  return { merged, changed };
 }
 
 /**
@@ -1335,7 +1383,7 @@ export function getActivitySummary({
     }
   }
 
-  // 第 3 层（Hook 逐轮兜底）：恢复未触发 Stop 就异常中断并被删除的对话记录
+  // 第 3 层（Hook 逐轮兜底）：恢复未触发 Stop 就异常中断并被删除的对话记录，或为已入账的已删对话补齐尾步
   if (existsSync(paths.telemetryDir)) {
     let timingFiles = [];
     try {
@@ -1352,9 +1400,6 @@ export function getActivitySummary({
       if (liveConvIds.has(convId)) continue;
 
       const existing = ledger.conversations[convId];
-      if (existing && (existing.source === 'transcript' || existing.source === 'snapshot')) {
-        continue;
-      }
 
       const timingPath = join(paths.telemetryDir, ent.name);
       let st;
@@ -1374,6 +1419,21 @@ export function getActivitySummary({
       if (!rawByDate) continue;
       const byDate = normalizeByDate(rawByDate);
       if (Object.keys(byDate).length === 0) continue;
+
+      if (existing && (existing.source === 'transcript' || existing.source === 'snapshot')) {
+        const { merged, changed } = mergeHookIntoByDate(existing.byDate, byDate);
+        if (changed) {
+          ledger.conversations[convId] = {
+            source: existing.source,
+            mtimeMs: existing.mtimeMs,
+            size: existing.size,
+            updatedAt: now,
+            byDate: merged,
+          };
+          dirty = true;
+        }
+        continue;
+      }
 
       if (
         !existing ||

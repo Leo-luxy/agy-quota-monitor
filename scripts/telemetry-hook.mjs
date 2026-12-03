@@ -27,7 +27,10 @@ import { fileURLToPath } from 'node:url';
 const PLUGIN_DIR_NAME = basename(dirname(dirname(fileURLToPath(import.meta.url)))) || 'quota-monitor';
 const CONV_ID_RE = /^[0-9a-fA-F-]{8,64}$/;
 const TAIL_BYTES = 64 * 1024;
+const MAX_TAIL_SCAN_BYTES = 4 * 1024 * 1024;
 const MAX_SNAPSHOT_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
+const MAX_POST_SNAPSHOT_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
+const POST_SNAPSHOT_MIN_INTERVAL_MS = 30 * 1000;
 
 function readStdin() {
   return new Promise((resolve) => {
@@ -60,7 +63,8 @@ function resolveAppDataDir(payload) {
 }
 
 /**
- * 读取 transcript.jsonl 末尾最多 64KB，提取最新步骤与最近一条 PLANNER_RESPONSE 快照。
+ * 从文件末尾渐进式向后分块读取 transcript.jsonl（最多 4MB），提取最新步骤与最近一条 PLANNER_RESPONSE 快照。
+ * 以 Buffer 边界拼接残缺行，避免在多字节 UTF-8 字符中间截断导致乱码。
  */
 function readTranscriptTailSnapshot(transcriptPath) {
   const empty = {
@@ -84,20 +88,11 @@ function readTranscriptTailSnapshot(transcriptPath) {
     const st = fstatSync(fd);
     if (!st.size) return empty;
 
-    const readSize = Math.min(st.size, TAIL_BYTES);
-    const startPos = st.size - readSize;
-    const buf = Buffer.allocUnsafe(readSize);
-    const bytesRead = readSync(fd, buf, 0, readSize, startPos);
-    if (bytesRead <= 0) return empty;
+    let endPos = st.size;
+    let scannedBytes = 0;
+    let chunkSize = TAIL_BYTES;
+    let tailCarry = Buffer.alloc(0);
 
-    let text = buf.subarray(0, bytesRead).toString('utf-8');
-    // 若从文件中间截断读取，丢弃首个可能不完整的行
-    if (startPos > 0) {
-      const firstNl = text.indexOf('\n');
-      text = firstNl >= 0 ? text.slice(firstNl + 1) : '';
-    }
-
-    const lines = text.split('\n');
     let lastStepIndex = null;
     let lastStepType = null;
     let lastPlannerStepIndex = null;
@@ -108,44 +103,89 @@ function readTranscriptTailSnapshot(transcriptPath) {
     let lastPlannerCacheWriteTokens = null;
     let lastPlannerOutputTokens = null;
 
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      let row;
-      try {
-        row = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (!row || typeof row !== 'object') continue;
+    while (endPos > 0 && scannedBytes < MAX_TAIL_SCAN_BYTES) {
+      const remainingBudget = MAX_TAIL_SCAN_BYTES - scannedBytes;
+      const readSize = Math.min(endPos, chunkSize, remainingBudget);
+      if (readSize <= 0) break;
 
-      if (lastStepIndex === null) {
-        lastStepIndex = Number.isFinite(Number(row.step_index)) ? Number(row.step_index) : null;
-        lastStepType = typeof row.type === 'string' ? row.type : null;
+      const startPos = endPos - readSize;
+      const chunkBuf = Buffer.allocUnsafe(readSize);
+      let offset = 0;
+      while (offset < readSize) {
+        const n = readSync(fd, chunkBuf, offset, readSize - offset, startPos + offset);
+        if (n <= 0) break;
+        offset += n;
+      }
+      if (offset <= 0) break;
+
+      scannedBytes += offset;
+      endPos = startPos;
+
+      const validChunk = offset === readSize ? chunkBuf : chunkBuf.subarray(0, offset);
+      const combined = tailCarry.length > 0 ? Buffer.concat([validChunk, tailCarry]) : validChunk;
+
+      let completeSlice;
+      if (startPos > 0) {
+        const firstNl = combined.indexOf(0x0a);
+        if (firstNl === -1) {
+          tailCarry = Buffer.from(combined);
+          chunkSize = Math.min(chunkSize * 4, 1024 * 1024);
+          continue;
+        }
+        tailCarry = Buffer.from(combined.subarray(0, firstNl));
+        completeSlice = combined.subarray(firstNl + 1);
+      } else {
+        tailCarry = Buffer.alloc(0);
+        completeSlice = combined;
       }
 
-      if (lastPlannerStepIndex === null && row.type === 'PLANNER_RESPONSE') {
-        lastPlannerStepIndex = Number.isFinite(Number(row.step_index)) ? Number(row.step_index) : null;
-        lastPlannerHasToolCalls = Array.isArray(row.tool_calls) && row.tool_calls.length > 0;
-        lastPlannerCreatedAt = typeof row.created_at === 'string' ? row.created_at : null;
-        lastPlannerInputTokens = Number.isFinite(Number(row.input_tokens))
-          ? Math.max(0, Number(row.input_tokens))
-          : null;
-        lastPlannerCacheReadTokens = Number.isFinite(Number(row.cache_read_tokens))
-          ? Math.max(0, Number(row.cache_read_tokens))
-          : null;
-        const rawCacheWrite = row.cache_creation_tokens ?? row.cache_creation_input_tokens;
-        lastPlannerCacheWriteTokens = Number.isFinite(Number(rawCacheWrite))
-          ? Math.max(0, Number(rawCacheWrite))
-          : null;
-        lastPlannerOutputTokens = Number.isFinite(Number(row.output_tokens))
-          ? Math.max(0, Number(row.output_tokens))
-          : null;
+      const lines = completeSlice.toString('utf-8').split('\n');
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        if (lastStepIndex !== null && !line.includes('PLANNER_RESPONSE')) continue;
+
+        let row;
+        try {
+          row = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (!row || typeof row !== 'object') continue;
+
+        if (lastStepIndex === null) {
+          lastStepIndex = Number.isFinite(Number(row.step_index)) ? Number(row.step_index) : null;
+          lastStepType = typeof row.type === 'string' ? row.type : null;
+        }
+
+        if (lastPlannerStepIndex === null && row.type === 'PLANNER_RESPONSE') {
+          lastPlannerStepIndex = Number.isFinite(Number(row.step_index)) ? Number(row.step_index) : null;
+          lastPlannerHasToolCalls = Array.isArray(row.tool_calls) && row.tool_calls.length > 0;
+          lastPlannerCreatedAt = typeof row.created_at === 'string' ? row.created_at : null;
+          lastPlannerInputTokens = Number.isFinite(Number(row.input_tokens))
+            ? Math.max(0, Number(row.input_tokens))
+            : null;
+          lastPlannerCacheReadTokens = Number.isFinite(Number(row.cache_read_tokens))
+            ? Math.max(0, Number(row.cache_read_tokens))
+            : null;
+          const rawCacheWrite = row.cache_creation_tokens ?? row.cache_creation_input_tokens;
+          lastPlannerCacheWriteTokens = Number.isFinite(Number(rawCacheWrite))
+            ? Math.max(0, Number(rawCacheWrite))
+            : null;
+          lastPlannerOutputTokens = Number.isFinite(Number(row.output_tokens))
+            ? Math.max(0, Number(row.output_tokens))
+            : null;
+        }
+
+        if (lastStepIndex !== null && lastPlannerStepIndex !== null) {
+          break;
+        }
       }
 
       if (lastStepIndex !== null && lastPlannerStepIndex !== null) {
         break;
       }
+      chunkSize = Math.min(chunkSize * 4, 1024 * 1024);
     }
 
     return {
@@ -218,20 +258,34 @@ function parseTranscriptDaily(text) {
 }
 
 /**
- * 在 Stop 时为当前对话持久化每日汇总快照，避免删除工作区后丢失累计 Token 记录。
+ * 为当前对话持久化每日汇总快照，避免删除工作区或异常中断后丢失累计 Token 记录。
+ * PostInvocation 时按 minIntervalMs 节流并限制最大体积；Stop 时无节流全量刷盘。
  */
-function writeActivitySnapshot(transcriptPath, snapshotDir, convId, now) {
+function writeActivitySnapshot(
+  transcriptPath,
+  snapshotDir,
+  convId,
+  now,
+  { minIntervalMs = 0, maxTranscriptBytes = MAX_SNAPSHOT_TRANSCRIPT_BYTES } = {}
+) {
   let tmpFile = '';
   try {
     if (!transcriptPath || typeof transcriptPath !== 'string' || !existsSync(transcriptPath)) return;
     const st = statSync(transcriptPath);
-    if (!st.isFile() || st.size <= 0 || st.size > MAX_SNAPSHOT_TRANSCRIPT_BYTES) return;
+    if (!st.isFile() || st.size <= 0 || st.size > maxTranscriptBytes) return;
 
     const snapshotFile = join(snapshotDir, `${convId}.json`);
     if (existsSync(snapshotFile)) {
       try {
         const existing = JSON.parse(readFileSync(snapshotFile, 'utf-8'));
         if (existing && existing.mtimeMs === st.mtimeMs && existing.size === st.size) {
+          return;
+        }
+        if (
+          minIntervalMs > 0 &&
+          Number.isFinite(Number(existing?.updatedAt)) &&
+          now - Number(existing.updatedAt) < minIntervalMs
+        ) {
           return;
         }
       } catch {
@@ -326,6 +380,11 @@ async function main() {
 
     if (eventName === 'Stop') {
       writeActivitySnapshot(payload.transcriptPath, snapshotDir, convId, now);
+    } else if (eventName === 'PostInvocation') {
+      writeActivitySnapshot(payload.transcriptPath, snapshotDir, convId, now, {
+        minIntervalMs: POST_SNAPSHOT_MIN_INTERVAL_MS,
+        maxTranscriptBytes: MAX_POST_SNAPSHOT_TRANSCRIPT_BYTES,
+      });
     }
   } catch {
     // 静默容错，绝不影响宿主 Agent 流程
