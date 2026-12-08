@@ -31,7 +31,7 @@
 
 - **当前对话实时遥测大卡片**：自动跟随当前正在查看的对话（每 2 秒基于 `mtime + size` 缓存增量同步）：
   - **模型识别与混合调度展示**：自动识别用户选定的主模型与实际执行模型（兼容 Plan/Execute 及 Orchestrator 编排混合模式），在混合调用时展示提示徽章与分模型步数分布。
-  - **上下文窗口占用百分比**：实时计算最新一步上下文总 Token（`input_tokens + cache_read_tokens + output_tokens`）相对模型窗口上限的占比与进度条，达到 75% 时自动提醒运行 `/compact`。
+  - **上下文窗口占用百分比（对齐官方口径）**：直连本地 Language Server 的 `GetCascadeTrajectoryGeneratorMetadata` 读取当前会话实际生效窗口上限（如 Antigravity 的 `512K` 自动压缩上限，十进制 `1K = 1,000`）与 `usage` 实测值（自动剔除不进入下轮历史的思考过程 Token），展示与官方完全一致的整数百分比（无 LS 时自动回退 `transcript.jsonl` + 官方生效上限映射），并在展开明细中呈现「指令与工具 / 对话历史 / 可用空间」原生拆分与细分项胶囊。达到 75% 时自动提醒运行 `/compact`。
   - **前缀缓存命中率**：精准展示单步与会话累计的 `cache_read_tokens` 命中占比（首轮智能显示“首轮冷启”）。
   - **毫秒级端到端 Token 输出速度（`t/s`）**：内置轻量无侵入生命周期计时 Hook（`hooks.json` 中的 `PreInvocation` / `PostInvocation` / `Stop`，绝不拦截工具也不向对话注入系统消息），以毫秒级精度测算每步生成速度；历史旧对话自动回退至日志时间戳估算。
 - **15 天 Token 趋势图与本月开发活跃热力图**：展开“明细”后可查看会话输入/输出比、累计缓存节省、近 15 天每日 Token 消耗柱状+平滑曲线图、全本地跨对话的本月开发活跃热力图，以及逐轮步骤明细表。
@@ -69,7 +69,7 @@ export COLAB_CLI_PYTHON=/path/to/colab-cli/bin/python
 ## 架构与隐私说明
 
 - **纯本地运行与零干扰设计**：
-  - 额度信息仅通过本地 Language Server（`ANTIGRAVITY_LS_ADDRESS`）读取。
+  - 额度与当前会话上下文元数据仅通过本地 Language Server（`ANTIGRAVITY_LS_ADDRESS`：`RetrieveUserQuotaSummary`、`GetUserStatus` 与 `GetCascadeTrajectoryGeneratorMetadata`）读取。
   - 对话遥测与热力图仅在本地读取 `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl` 及 `sidecar_data/` 下的 Hook 计时记录，绝不上传任何对话内容。
   - 计时 Hook（`scripts/telemetry-hook.mjs`）任何异常均静默回退并恒定输出 `{}`，绝不阻塞或影响宿主 Agent 执行。
 - **邮箱脱敏保护**：账号邮箱默认采用掩码显示（如 `al***@example.com`），点击即可切换明文/脱敏。

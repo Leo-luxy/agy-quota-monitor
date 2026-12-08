@@ -72,16 +72,31 @@
   function formatTokensShort(n) {
     if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return '--';
     if (n < 1000) return String(Math.round(n));
-    if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
-    return `${(n / 1_000_000).toFixed(2)}M`;
+    if (n < 1_000_000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}K`;
+    return `${(n / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`;
   }
 
   function formatWindowCap(n) {
     if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '--';
     if (n >= 1_000_000 && n <= 1_060_000) return '1M';
-    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-    if (n >= 1000) return `${Math.round(n / 1000)}k`;
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+    if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}K`;
     return String(Math.round(n));
+  }
+
+  function contextSourceLabel(winSrc, usedSrc) {
+    const winMap = {
+      ls_session: '官方会话生效上限',
+      ls: 'Language Server',
+      preset: 'Antigravity 官方窗口映射',
+      default: 'Antigravity 默认窗口',
+    };
+    const usedMap = {
+      ls_usage: '官方实测 usage（不含思考）',
+      ls_estimated: '官方会话预估',
+      transcript: '日志实测（回退）',
+    };
+    return [winMap[winSrc] || '官方窗口映射', usedMap[usedSrc] || ''].filter(Boolean).join(' · ');
   }
 
   function formatSpeed(tps) {
@@ -1339,6 +1354,93 @@
     });
   }
 
+  function renderContextBreakdownCard(latest, ctxFrac) {
+    const bd = latest?.contextBreakdown;
+    if (!bd) return null;
+
+    const maxTokens = bd.maxTokens > 0 ? bd.maxTokens : latest.contextWindowTokens || 0;
+    const instrPct = maxTokens > 0 ? Math.max(0, Math.min(100, (bd.instructionsTokens / maxTokens) * 100)) : 0;
+    const convPct =
+      maxTokens > 0 ? Math.max(0, Math.min(100 - instrPct, (bd.conversationTokens / maxTokens) * 100)) : 0;
+    const freeTokens =
+      typeof bd.freeTokens === 'number'
+        ? bd.freeTokens
+        : maxTokens > 0
+          ? Math.max(0, maxTokens - bd.usedTokens)
+          : 0;
+    const cTone = contextTone(ctxFrac);
+
+    const card = document.createElement('div');
+    card.className = 'ctx-breakdown-card';
+
+    const head = document.createElement('div');
+    head.className = 'ctx-breakdown-head';
+    head.innerHTML = `
+      <span class="ctx-breakdown-title">上下文窗口构成</span>
+      <span class="ctx-breakdown-meta">${esc(formatTokensShort(bd.usedTokens))} / ${esc(formatWindowCap(maxTokens))} tokens · ${esc(formatPctInt(ctxFrac))}</span>
+    `;
+    card.appendChild(head);
+
+    const bar = document.createElement('div');
+    bar.className = 'ctx-breakdown-bar';
+    bar.innerHTML = `
+      <div class="ctx-bd-seg seg-instr" style="width:${instrPct.toFixed(2)}%" title="指令与工具：${bd.instructionsTokens.toLocaleString()} tokens"></div>
+      <div class="ctx-bd-seg seg-conv fill-${cTone}" style="width:${convPct.toFixed(2)}%" title="对话历史：${bd.conversationTokens.toLocaleString()} tokens"></div>
+    `;
+    card.appendChild(bar);
+
+    const rows = document.createElement('div');
+    rows.className = 'ctx-breakdown-rows';
+    const items = [
+      {
+        dotCls: 'is-instr',
+        label: '指令与工具',
+        val: bd.instructionsTokens,
+        tip: `系统提示词、工具 schema、Rules、Skills 与 MCP：${bd.instructionsTokens.toLocaleString()} tokens`,
+      },
+      {
+        dotCls: `is-conv tone-${cTone}`,
+        label: '对话历史',
+        val: bd.conversationTokens,
+        tip: `用户消息、助手可见回复与工具结果：${bd.conversationTokens.toLocaleString()} tokens`,
+      },
+      {
+        dotCls: 'is-free',
+        label: '可用空间',
+        val: freeTokens,
+        tip: `距离当前窗口上限剩余：${freeTokens.toLocaleString()} tokens`,
+      },
+    ];
+    for (const item of items) {
+      const row = document.createElement('div');
+      row.className = 'ctx-bd-row';
+      row.title = item.tip;
+      row.innerHTML = `
+        <span class="ctx-bd-label"><i class="ctx-bd-dot ${item.dotCls}" aria-hidden="true"></i><span>${esc(item.label)}</span></span>
+        <span class="ctx-bd-val">${esc(formatTokensShort(item.val))}</span>
+      `;
+      rows.appendChild(row);
+    }
+    card.appendChild(rows);
+
+    const subs = Array.isArray(bd.subcategories) ? bd.subcategories : [];
+    if (subs.length > 0) {
+      const chips = document.createElement('div');
+      chips.className = 'ctx-breakdown-chips';
+      for (const sub of subs) {
+        const subPct = maxTokens > 0 ? ((sub.tokens / maxTokens) * 100).toFixed(1) : '0.0';
+        const chip = document.createElement('span');
+        chip.className = 'ctx-bd-chip';
+        chip.title = `${sub.label}：${sub.tokens.toLocaleString()} tokens（占窗口 ${subPct}%）`;
+        chip.textContent = `${sub.label} ${formatTokensShort(sub.tokens)}`;
+        chips.appendChild(chip);
+      }
+      card.appendChild(chips);
+    }
+
+    return card;
+  }
+
   function renderTelemetryCard(force = false) {
     const sec = $('telemetry-section');
     if (!sec) return;
@@ -1504,29 +1606,59 @@
     const grid = document.createElement('div');
     grid.className = 'telemetry-grid';
 
-    // 指标 1：上下文占用
+    // 指标 1：上下文占用（全方位对齐官方 512K 有效上限、整数百分比与十进制 K 格式化）
     const ctxFrac = latest.contextUsageFraction;
     const cTone = contextTone(ctxFrac);
     const ctxPctText =
       typeof ctxFrac === 'number' && Number.isFinite(ctxFrac)
-        ? `${(ctxFrac * 100).toFixed(1)}%`
+        ? formatPctInt(ctxFrac)
         : '--';
+    const ctxPreciseText = formatPctPrecise(ctxFrac);
     const ctxBarPct =
       typeof ctxFrac === 'number' && Number.isFinite(ctxFrac)
         ? Math.max(0, Math.min(100, ctxFrac * 100))
         : 0;
     const ctxSub = `${formatTokensShort(latest.contextTokens)} / ${formatWindowCap(latest.contextWindowTokens)}`;
+    const bd = latest.contextBreakdown;
+    const ctxSrcText = contextSourceLabel(latest.contextWindowSource, latest.contextUsedSource);
+    const ctxTipLines = [
+      `最新上下文占用：${latest.contextTokens.toLocaleString()} / ${latest.contextWindowTokens.toLocaleString()} tokens（${ctxPreciseText}）`,
+      `统计口径：${ctxSrcText}`,
+    ];
+    if (bd) {
+      ctxTipLines.push(
+        `指令与工具：${formatTokensShort(bd.instructionsTokens)} · 对话历史：${formatTokensShort(bd.conversationTokens)} · 可用：${formatTokensShort(bd.freeTokens)}`
+      );
+    }
+    if (
+      latest.contextWindowNativeTokens &&
+      latest.contextWindowNativeTokens > latest.contextWindowTokens
+    ) {
+      ctxTipLines.push(
+        `模型底层原生窗口 ${formatWindowCap(latest.contextWindowNativeTokens)}，Antigravity 生效上限 ${formatWindowCap(latest.contextWindowTokens)}`
+      );
+    }
+
+    let ctxBarHtml = `<div class="telemetry-bar-track"><div class="telemetry-bar-fill fill-${cTone}" style="width:${ctxBarPct.toFixed(1)}%"></div></div>`;
+    if (bd && latest.contextWindowTokens > 0) {
+      const iPct = Math.max(0, Math.min(100, (bd.instructionsTokens / latest.contextWindowTokens) * 100));
+      const cPct = Math.max(
+        0,
+        Math.min(100 - iPct, (bd.conversationTokens / latest.contextWindowTokens) * 100)
+      );
+      ctxBarHtml = `<div class="telemetry-bar-track is-stacked"><div class="telemetry-bar-seg seg-instr" style="width:${iPct.toFixed(2)}%"></div><div class="telemetry-bar-seg fill-${cTone}" style="width:${cPct.toFixed(2)}%"></div></div>`;
+    }
 
     const ctxTile = document.createElement('div');
     ctxTile.className = 'telemetry-tile';
-    ctxTile.title = `最新上下文占用：${latest.contextTokens.toLocaleString()} / ${latest.contextWindowTokens.toLocaleString()} tokens（口径：${latest.contextWindowSource === 'ls' ? 'Language Server' : '模型窗口映射'}）`;
+    ctxTile.title = ctxTipLines.join('\n');
     ctxTile.innerHTML = `
       <div class="telemetry-tile-top">
         <span class="telemetry-tile-label">上下文占用</span>
         <span class="telemetry-tile-tag">${formatWindowCap(latest.contextWindowTokens)}</span>
       </div>
       <div class="telemetry-val tone-${cTone}">${esc(ctxPctText)}</div>
-      <div class="telemetry-bar-track"><div class="telemetry-bar-fill fill-${cTone}" style="width:${ctxBarPct.toFixed(1)}%"></div></div>
+      ${ctxBarHtml}
       <div class="telemetry-sub">${esc(ctxSub)}</div>
     `;
     grid.appendChild(ctxTile);
@@ -1621,7 +1753,7 @@
     if (t.contextAlert === 'danger' && typeof ctxFrac === 'number') {
       const alertBar = document.createElement('div');
       alertBar.className = 'telemetry-alert-bar';
-      alertBar.innerHTML = `<span>上下文占用已达 <strong>${(ctxFrac * 100).toFixed(1)}%</strong>，建议在输入框运行 <code>/compact</code> 压缩会话历史。</span>`;
+      alertBar.innerHTML = `<span>上下文占用已达 <strong>${esc(formatPctInt(ctxFrac))}</strong>（${esc(formatTokensShort(latest.contextTokens))} / ${esc(formatWindowCap(latest.contextWindowTokens))}），接近自动压缩阈值，建议运行 <code>/compact</code>。</span>`;
       card.appendChild(alertBar);
     }
 
@@ -1664,6 +1796,11 @@
         sumGrid.appendChild(box);
       }
       detail.appendChild(sumGrid);
+
+      const breakdownCard = renderContextBreakdownCard(latest, ctxFrac);
+      if (breakdownCard) {
+        detail.appendChild(breakdownCard);
+      }
 
       // 左 3/4 近 15 天 Token 消耗 + 右 1/4 月度开发热力图
       const activityRow = document.createElement('div');
@@ -1749,7 +1886,7 @@
       const foot = document.createElement('div');
       foot.className = 'telemetry-footnote';
       foot.textContent =
-        '说明：端到端输出速度（含首字延迟与思考过程）；多工具并行调用按末个工具派发时刻计，过短秒级估算自动过滤。';
+        '说明：上下文占用按 Antigravity 官方有效窗口（如 512K）与实测 usage（不含思考过程，1K=1000）统计；输出速度含首字延迟与思考过程，多工具并行按末个工具派发时刻计。';
       detail.appendChild(foot);
 
       card.appendChild(detail);

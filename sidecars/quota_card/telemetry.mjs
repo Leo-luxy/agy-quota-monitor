@@ -181,9 +181,12 @@ function matchModelConfig(modelId, modelConfigs = []) {
 
 /**
  * 解析模型的上下文窗口上限（tokens）。
+ * 优先采用 Language Server 会话级有效上限（如 Antigravity 512K 自动压缩上限），
+ * 其次按 Antigravity 官方有效窗口预设（十进制 K = 1,000）兜底。
  */
-export function resolveContextWindow(modelId, modelConfigs = []) {
+export function resolveContextWindow(modelId, modelConfigs = [], { sessionMaxTokens } = {}) {
   const cfg = matchModelConfig(modelId, modelConfigs);
+  let cfgTokens = null;
   if (cfg && typeof cfg === 'object') {
     const candidateKeys = [
       'contextWindow',
@@ -195,30 +198,309 @@ export function resolveContextWindow(modelId, modelConfigs = []) {
     ];
     for (const k of candidateKeys) {
       const val = Number(cfg[k]);
-      if (Number.isFinite(val) && val >= 32768) {
-        return { tokens: val, source: 'ls' };
+      if (Number.isFinite(val) && val >= 16_384) {
+        cfgTokens = Math.round(val);
+        break;
       }
     }
   }
 
   const lower = String(modelId || '').toLowerCase();
-  if (lower.includes('gemini') || lower.includes('orchestrator')) {
-    return { tokens: 1_048_576, source: 'preset' };
-  }
-  if (lower.includes('claude')) {
-    return { tokens: lower.includes('1m') ? 1_000_000 : 200_000, source: 'preset' };
-  }
-  if (lower.includes('gpt-4.1') || lower.includes('gpt4.1')) {
-    return { tokens: 1_047_576, source: 'preset' };
-  }
-  if (lower.includes('gpt-5') || lower.includes('o3') || lower.includes('o4')) {
-    return { tokens: lower.includes('400k') ? 400_000 : 200_000, source: 'preset' };
-  }
-  if (lower.includes('gpt-4o')) {
-    return { tokens: 128_000, source: 'preset' };
+  const isAntigravity512kFamily =
+    lower.includes('gemini') ||
+    lower.includes('orchestrator') ||
+    lower.includes('gpt-4.1') ||
+    lower.includes('gpt4.1');
+
+  let nativeTokens = cfgTokens;
+  if (!nativeTokens && (lower.includes('gemini') || lower.includes('orchestrator'))) {
+    nativeTokens = 1_048_576;
+  } else if (!nativeTokens && (lower.includes('gpt-4.1') || lower.includes('gpt4.1'))) {
+    nativeTokens = 1_000_000;
   }
 
-  return { tokens: 1_048_576, source: 'default' };
+  const sessionVal = Number(sessionMaxTokens);
+  if (Number.isFinite(sessionVal) && sessionVal >= 16_384) {
+    return { tokens: Math.round(sessionVal), source: 'ls_session', nativeTokens };
+  }
+
+  // GetUserStatus 的 clientModelConfigs 若返回 <= 512K（或非 512K 裁剪系列）可直接采纳；
+  // 若对 Gemini/Orchestrator 等返回了 1M 原生上限，则仅作 nativeTokens 保留，窗口按官方 512K 生效上限计。
+  if (cfgTokens && (!isAntigravity512kFamily || cfgTokens <= 512_000)) {
+    return { tokens: cfgTokens, source: 'ls', nativeTokens };
+  }
+
+  if (lower.includes('gemini') || lower.includes('orchestrator')) {
+    return { tokens: 512_000, source: 'preset', nativeTokens: nativeTokens || 1_048_576 };
+  }
+  if (lower.includes('claude')) {
+    return { tokens: lower.includes('1m') ? 1_000_000 : 200_000, source: 'preset', nativeTokens };
+  }
+  if (lower.includes('gpt-4.1') || lower.includes('gpt4.1')) {
+    return { tokens: 512_000, source: 'preset', nativeTokens: nativeTokens || 1_000_000 };
+  }
+  if (lower.includes('gpt-5') || lower.includes('o3') || lower.includes('o4')) {
+    return { tokens: lower.includes('400k') ? 400_000 : 200_000, source: 'preset', nativeTokens };
+  }
+  if (lower.includes('gpt-4o') || lower.includes('gpt-oss')) {
+    return { tokens: 128_000, source: 'preset', nativeTokens };
+  }
+
+  return { tokens: 512_000, source: 'default', nativeTokens };
+}
+
+function parseNonNegInt(val) {
+  if (typeof val === 'number') {
+    return Number.isFinite(val) && val >= 0 ? Math.round(val) : null;
+  }
+  if (typeof val === 'string' && val.trim() !== '') {
+    const n = Number(val);
+    return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+  }
+  return null;
+}
+
+const TOKEN_GROUP_META = [
+  { match: /(?:^|_)SYSTEM_PROMPT$|^1$/i, key: 'system_prompt', label: '系统提示词', bucket: 'instructions', order: 1 },
+  { match: /(?:^|_)MCP_TOOLS$|^4$/i, key: 'mcp_tools', label: 'MCP 工具', bucket: 'instructions', order: 3 },
+  { match: /(?:^|_)(?:SYSTEM_)?TOOLS$|^2$/i, key: 'tools', label: '系统工具', bucket: 'instructions', order: 2 },
+  { match: /(?:^|_)RULES$|^3$/i, key: 'rules', label: '规则文件', bucket: 'instructions', order: 4 },
+  { match: /(?:^|_)SKILLS$|^5$/i, key: 'skills', label: '技能定义', bucket: 'instructions', order: 5 },
+  { match: /(?:^|_)SUBAGENTS$|^6$/i, key: 'subagents', label: '子代理', bucket: 'instructions', order: 6 },
+  {
+    match: /(?:^|_)(?:LEGACY_)?(?:WORKFLOWS|PLUGINS|FLOWS)$|^(?:8|9|10)$/i,
+    key: 'extensions',
+    label: '扩展与工作流',
+    bucket: 'instructions',
+    order: 7,
+  },
+  { match: /(?:^|_)CHAT_MESSAGES$|^7$/i, key: 'chat_messages', label: '对话历史', bucket: 'conversation', order: 9 },
+];
+
+function resolveTokenGroupMeta(rawType) {
+  const str = String(rawType ?? '').trim();
+  for (const item of TOKEN_GROUP_META) {
+    if (item.match.test(str)) return item;
+  }
+  return { key: 'other', label: '其他系统开销', bucket: 'instructions', order: 8 };
+}
+
+/**
+ * 将 Language Server 下发的 tokenBreakdown.groups 聚合对齐为官方的
+ * 「指令与工具 (Instructions and tools) / 对话历史 (Conversation) / 可用空间 (Free)」三段式构成。
+ */
+export function buildOfficialContextBreakdown(usedTokens, maxTokens, rawBreakdown) {
+  const used = parseNonNegInt(usedTokens);
+  if (used === null) return null;
+  const max = parseNonNegInt(maxTokens) ?? 0;
+
+  const rawGroups = Array.isArray(rawBreakdown?.groups) ? rawBreakdown.groups : [];
+  if (rawGroups.length === 0) return null;
+
+  const grouped = new Map();
+  for (const grp of rawGroups) {
+    if (!grp || typeof grp !== 'object') continue;
+    const n = parseNonNegInt(grp.numTokens ?? grp.tokens);
+    if (n === null || n <= 0) continue;
+    const meta = resolveTokenGroupMeta(grp.type);
+    const prev = grouped.get(meta.key);
+    if (prev) {
+      prev.tokens += n;
+    } else {
+      grouped.set(meta.key, {
+        key: meta.key,
+        label: meta.label,
+        bucket: meta.bucket,
+        order: meta.order,
+        tokens: n,
+      });
+    }
+  }
+
+  if (grouped.size === 0) return null;
+
+  const entries = [...grouped.values()].sort((a, b) => a.order - b.order);
+  const rawTotal = entries.reduce((sum, item) => sum + item.tokens, 0);
+
+  if (rawTotal > used && used > 0) {
+    const scale = used / rawTotal;
+    let allocated = 0;
+    for (let i = 0; i < entries.length - 1; i++) {
+      const scaled = Math.min(used - allocated, Math.round(entries[i].tokens * scale));
+      entries[i].tokens = Math.max(0, scaled);
+      allocated += entries[i].tokens;
+    }
+    entries[entries.length - 1].tokens = Math.max(0, used - allocated);
+  } else if (rawTotal > used && used === 0) {
+    for (const item of entries) item.tokens = 0;
+  } else if (rawTotal < used) {
+    const delta = used - rawTotal;
+    const chatEntry = entries.find((item) => item.key === 'chat_messages');
+    if (chatEntry) {
+      chatEntry.tokens += delta;
+    } else {
+      entries.push({
+        key: 'chat_messages',
+        label: '对话历史',
+        bucket: 'conversation',
+        order: 9,
+        tokens: delta,
+      });
+    }
+  }
+
+  let instructionsTokens = 0;
+  let conversationTokens = 0;
+  const subcategories = [];
+  for (const item of entries) {
+    if (item.tokens <= 0) continue;
+    if (item.bucket === 'conversation') {
+      conversationTokens += item.tokens;
+    } else {
+      instructionsTokens += item.tokens;
+      subcategories.push({
+        key: item.key,
+        label: item.label,
+        tokens: item.tokens,
+        bucket: item.bucket,
+      });
+    }
+  }
+
+  const freeTokens = max > 0 ? Math.max(0, max - used) : 0;
+  return {
+    usedTokens: used,
+    maxTokens: max,
+    freeTokens,
+    instructionsTokens,
+    conversationTokens,
+    instructionsFraction: max > 0 ? instructionsTokens / max : 0,
+    conversationFraction: max > 0 ? conversationTokens / max : 0,
+    freeFraction: max > 0 ? freeTokens / max : 0,
+    subcategories,
+  };
+}
+
+function getMaxStepIndexFromEntry(entry) {
+  const indices = Array.isArray(entry?.stepIndices)
+    ? entry.stepIndices.map((v) => Number(v)).filter((v) => Number.isFinite(v))
+    : [];
+  return indices.length > 0 ? Math.max(...indices) : NaN;
+}
+
+/**
+ * 从 GetCascadeTrajectoryGeneratorMetadata 返回的数组中提取最新官方上下文快照。
+ */
+export function extractOfficialContextSnapshot(generatorMetadata = []) {
+  if (!Array.isArray(generatorMetadata) || generatorMetadata.length === 0) return null;
+
+  let latestIdx = -1;
+  for (let i = generatorMetadata.length - 1; i >= 0; i--) {
+    const cm = generatorMetadata[i]?.chatModel;
+    if (!cm || typeof cm !== 'object') continue;
+    const usage = cm.usage || {};
+    const cwm = cm.chatStartMetadata?.contextWindowMetadata || {};
+    const hasUsage =
+      (parseNonNegInt(usage.inputTokens) ?? 0) > 0 ||
+      (parseNonNegInt(usage.cacheReadTokens) ?? 0) > 0 ||
+      (parseNonNegInt(usage.cacheWriteTokens) ?? 0) > 0 ||
+      (parseNonNegInt(usage.outputTokens) ?? 0) > 0;
+    const hasCwm =
+      parseNonNegInt(cwm.estimatedTokensUsed) !== null ||
+      (parseNonNegInt(cwm.maxContextTokens) ?? 0) > 0;
+    if (hasUsage || hasCwm) {
+      latestIdx = i;
+      break;
+    }
+  }
+
+  if (latestIdx < 0) return null;
+
+  const latestEntry = generatorMetadata[latestIdx];
+  const cm = latestEntry.chatModel || {};
+  const usage = cm.usage || {};
+  const cwm = cm.chatStartMetadata?.contextWindowMetadata || {};
+
+  let maxContextTokens = parseNonNegInt(cwm.maxContextTokens);
+  if (!maxContextTokens || maxContextTokens <= 0) {
+    maxContextTokens = null;
+    for (let i = latestIdx - 1; i >= 0; i--) {
+      const mx = parseNonNegInt(
+        generatorMetadata[i]?.chatModel?.chatStartMetadata?.contextWindowMetadata?.maxContextTokens
+      );
+      if (mx && mx > 0) {
+        maxContextTokens = mx;
+        break;
+      }
+    }
+  }
+
+  let rawBreakdown = cwm.tokenBreakdown;
+  if (!Array.isArray(rawBreakdown?.groups) || rawBreakdown.groups.length === 0) {
+    for (let i = latestIdx - 1; i >= 0; i--) {
+      const tb = generatorMetadata[i]?.chatModel?.chatStartMetadata?.contextWindowMetadata?.tokenBreakdown;
+      if (Array.isArray(tb?.groups) && tb.groups.length > 0) {
+        rawBreakdown = tb;
+        break;
+      }
+    }
+  }
+
+  const inputTokens = parseNonNegInt(usage.inputTokens) ?? 0;
+  const cacheReadTokens = parseNonNegInt(usage.cacheReadTokens) ?? 0;
+  const cacheWriteTokens = parseNonNegInt(usage.cacheWriteTokens) ?? 0;
+  const outputTokens = parseNonNegInt(usage.outputTokens);
+  const responseOutputTokens = parseNonNegInt(usage.responseOutputTokens);
+  const thinkingOutputTokens = parseNonNegInt(usage.thinkingOutputTokens);
+  const totalIn = inputTokens + cacheReadTokens + cacheWriteTokens;
+
+  // 官方上下文占位只计入可见回复，剔除不进入下轮历史的思考过程 Token
+  const visibleOutput =
+    responseOutputTokens !== null
+      ? responseOutputTokens
+      : outputTokens !== null && thinkingOutputTokens !== null
+        ? Math.max(0, outputTokens - thinkingOutputTokens)
+        : outputTokens ?? 0;
+
+  const estimatedTokensUsed = parseNonNegInt(cwm.estimatedTokensUsed);
+  let usedTokens = null;
+  let usedSource = null;
+  if (totalIn > 0) {
+    usedTokens = totalIn + visibleOutput;
+    usedSource = 'ls_usage';
+  } else if (estimatedTokensUsed !== null) {
+    usedTokens = estimatedTokensUsed;
+    usedSource = 'ls_estimated';
+  }
+
+  const checkpointRaw = Number(cm.chatStartMetadata?.checkpointIndex);
+  const checkpointIndex = Number.isFinite(checkpointRaw) ? checkpointRaw : null;
+  const breakdown =
+    usedTokens !== null ? buildOfficialContextBreakdown(usedTokens, maxContextTokens ?? 0, rawBreakdown) : null;
+
+  return {
+    stepIndex: getMaxStepIndexFromEntry(latestEntry),
+    model: typeof cm.responseModel === 'string' && cm.responseModel ? cm.responseModel : typeof cm.model === 'string' ? cm.model : '',
+    modelDisplayName: typeof cm.modelDisplayName === 'string' ? cm.modelDisplayName : '',
+    usedTokens,
+    usedSource,
+    estimatedTokensUsed,
+    maxContextTokens,
+    visibleOutput,
+    thinkingOutputTokens: thinkingOutputTokens ?? 0,
+    checkpointIndex,
+    usage: {
+      inputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      outputTokens: outputTokens ?? 0,
+      visibleOutput,
+      thinkingOutputTokens: thinkingOutputTokens ?? 0,
+      totalIn,
+    },
+    rawBreakdown: rawBreakdown || null,
+    breakdown,
+  };
 }
 
 const INTERNAL_SLUG_LABELS = [
@@ -347,8 +629,16 @@ export function parseTranscriptLines(text) {
         Number(row.cache_creation_tokens ?? row.cache_creation_input_tokens) || 0
       );
       const output = Math.max(0, Number(row.output_tokens) || 0);
+      const responseOutput = parseNonNegInt(row.response_output_tokens);
+      const thinkingOutput = parseNonNegInt(row.thinking_output_tokens);
+      const visibleOutput =
+        responseOutput !== null
+          ? responseOutput
+          : thinkingOutput !== null
+            ? Math.max(0, output - thinkingOutput)
+            : output;
       const totalIn = uncachedIn + cacheRead + cacheWrite;
-      const contextTokens = totalIn + output;
+      const contextTokens = totalIn + visibleOutput;
       const hasToolCalls = Array.isArray(row.tool_calls) && row.tool_calls.length > 0;
 
       stepEntry.planner = {
@@ -361,6 +651,7 @@ export function parseTranscriptLines(text) {
         cacheWrite,
         totalIn,
         output,
+        visibleOutput,
         contextTokens,
         cacheHitFraction: totalIn > 0 ? cacheRead / totalIn : null,
         hasToolCalls,
@@ -478,11 +769,14 @@ export function computeTelemetry({
   transcriptParsed,
   timingParsed,
   modelConfigs = [],
+  generatorMetadata = null,
   now = Date.now(),
 } = {}) {
   const plannerSteps = transcriptParsed?.plannerSteps || [];
   const invocations = timingParsed?.invocations || [];
   const rawOpenPre = timingParsed?.openPre || null;
+  const officialCtx = extractOfficialContextSnapshot(generatorMetadata);
+  const sessionMaxTokens = officialCtx?.maxContextTokens || null;
 
   let inProgress = null;
   if (rawOpenPre && now - rawOpenPre.ts >= 0 && now - rawOpenPre.ts < IN_PROGRESS_TTL_MS) {
@@ -495,7 +789,7 @@ export function computeTelemetry({
     };
   }
 
-  if (plannerSteps.length === 0 && !inProgress) {
+  if (plannerSteps.length === 0 && !inProgress && !officialCtx) {
     return { empty: true };
   }
 
@@ -578,7 +872,7 @@ export function computeTelemetry({
       elapsedMs = null;
     }
 
-    const win = resolveContextWindow(step.model, modelConfigs);
+    const win = resolveContextWindow(step.model, modelConfigs, { sessionMaxTokens });
     const contextUsageFraction = win.tokens > 0 ? step.contextTokens / win.tokens : null;
 
     return {
@@ -587,11 +881,13 @@ export function computeTelemetry({
       modelLabel: formatModelLabel(step.model, modelConfigs),
       contextWindowTokens: win.tokens,
       contextWindowSource: win.source,
+      contextWindowNativeTokens: win.nativeTokens || null,
       uncachedIn: step.uncachedIn,
       cacheRead: step.cacheRead,
       cacheWrite: step.cacheWrite,
       totalIn: step.totalIn,
       output: step.output,
+      visibleOutput: step.visibleOutput,
       contextTokens: step.contextTokens,
       contextUsageFraction,
       cacheHitFraction: step.cacheHitFraction,
@@ -615,12 +911,13 @@ export function computeTelemetry({
     .sort((a, b) => b.steps - a.steps);
 
   const selectedLabel = transcriptParsed?.selectedModelLabel || null;
-  const activeId = inProgress?.model || last?.model || '';
+  const activeId = inProgress?.model || last?.model || officialCtx?.model || '';
   const activeLabel =
     (inProgress?.modelLabel && inProgress.modelLabel !== '等待模型响应'
       ? inProgress.modelLabel
       : '') ||
     last?.modelLabel ||
+    (officialCtx?.modelDisplayName || (officialCtx?.model ? formatModelLabel(officialCtx.model, modelConfigs) : '')) ||
     '等待模型响应';
   const displayLabel = selectedLabel || activeLabel;
   const isHybrid =
@@ -673,11 +970,81 @@ export function computeTelemetry({
     latest = {
       ...last,
       isColdStart: last.cacheRead === 0 && enriched.length === 1,
+      contextUsedSource: 'transcript',
+      estimatedTokensUsed: officialCtx?.estimatedTokensUsed ?? null,
+      checkpointIndex: officialCtx?.checkpointIndex ?? null,
+      contextBreakdown: null,
     };
-    if (typeof last.contextUsageFraction === 'number') {
-      if (last.contextUsageFraction >= 0.75) contextAlert = 'danger';
-      else if (last.contextUsageFraction >= 0.5) contextAlert = 'warn';
+
+    const officialMatchesLatest =
+      officialCtx &&
+      (!Number.isFinite(officialCtx.stepIndex) ||
+        !Number.isFinite(last.stepIndex) ||
+        officialCtx.stepIndex >= last.stepIndex - 2 ||
+        (officialCtx.usedTokens ?? 0) > 0);
+
+    if (officialMatchesLatest) {
+      if (officialCtx.maxContextTokens && officialCtx.maxContextTokens > 0) {
+        latest.contextWindowTokens = officialCtx.maxContextTokens;
+        latest.contextWindowSource = 'ls_session';
+      }
+      if (officialCtx.usedTokens !== null && officialCtx.usedTokens >= 0) {
+        latest.contextTokens = officialCtx.usedTokens;
+        latest.contextUsedSource = officialCtx.usedSource || 'ls_usage';
+      }
+      latest.contextUsageFraction =
+        latest.contextWindowTokens > 0 ? latest.contextTokens / latest.contextWindowTokens : null;
+      latest.contextBreakdown =
+        buildOfficialContextBreakdown(
+          latest.contextTokens,
+          latest.contextWindowTokens,
+          officialCtx.rawBreakdown
+        ) || null;
     }
+    latest.freeTokens =
+      latest.contextWindowTokens > 0
+        ? Math.max(0, latest.contextWindowTokens - latest.contextTokens)
+        : 0;
+  } else if (officialCtx && officialCtx.usedTokens !== null) {
+    const win = resolveContextWindow(officialCtx.model, modelConfigs, { sessionMaxTokens });
+    const u = officialCtx.usage;
+    latest = {
+      stepIndex: Number.isFinite(officialCtx.stepIndex) ? officialCtx.stepIndex : 0,
+      model: officialCtx.model,
+      modelLabel: activeLabel,
+      contextWindowTokens: win.tokens,
+      contextWindowSource: win.source,
+      contextWindowNativeTokens: win.nativeTokens || null,
+      uncachedIn: u.inputTokens,
+      cacheRead: u.cacheReadTokens,
+      cacheWrite: u.cacheWriteTokens,
+      totalIn: u.totalIn,
+      output: u.outputTokens,
+      visibleOutput: u.visibleOutput,
+      contextTokens: officialCtx.usedTokens,
+      contextUsageFraction: win.tokens > 0 ? officialCtx.usedTokens / win.tokens : null,
+      contextUsedSource: officialCtx.usedSource || 'ls_usage',
+      estimatedTokensUsed: officialCtx.estimatedTokensUsed ?? null,
+      checkpointIndex: officialCtx.checkpointIndex ?? null,
+      contextBreakdown:
+        buildOfficialContextBreakdown(
+          officialCtx.usedTokens,
+          win.tokens,
+          officialCtx.rawBreakdown
+        ) || null,
+      freeTokens: win.tokens > 0 ? Math.max(0, win.tokens - officialCtx.usedTokens) : 0,
+      cacheHitFraction: u.totalIn > 0 ? u.cacheReadTokens / u.totalIn : null,
+      elapsedMs: null,
+      tokensPerSec: null,
+      timingSource: 'none',
+      createdAt: null,
+      isColdStart: u.cacheReadTokens === 0,
+    };
+  }
+
+  if (latest && typeof latest.contextUsageFraction === 'number') {
+    if (latest.contextUsageFraction >= 0.75) contextAlert = 'danger';
+    else if (latest.contextUsageFraction >= 0.5) contextAlert = 'warn';
   }
 
   return {
@@ -719,14 +1086,12 @@ function findLatestTranscript(brainDir) {
 }
 
 /**
- * 获取指定对话（或最近活跃对话）的遥测快照。
+ * 解析并校验目标对话 ID 及其本地路径（供 sidecar 服务端提前决定需查询哪个会话的 LS 元数据）。
  */
-export function getTelemetrySnapshot({
+export function resolveTargetConversation({
   conversationId = '',
-  modelConfigs = [],
   dataDir,
   appDataDir,
-  now = Date.now(),
 } = {}) {
   const paths = resolveAppPaths({ dataDir, appDataDir });
   const rawConv = typeof conversationId === 'string' ? conversationId.trim() : '';
@@ -735,51 +1100,102 @@ export function getTelemetrySnapshot({
     return {
       ok: false,
       error: '无效的 conversationId 参数',
+      paths,
+    };
+  }
+
+  if (rawConv) {
+    return {
+      ok: true,
+      conversationId: rawConv,
+      resolvedBy: 'active',
+      transcriptPath: join(paths.brainDir, rawConv, '.system_generated', 'logs', 'transcript.jsonl'),
+      timingPath: join(paths.telemetryDir, `${rawConv}.jsonl`),
+      paths,
+    };
+  }
+
+  const latest = findLatestTranscript(paths.brainDir);
+  if (!latest) {
+    return {
+      ok: true,
+      conversationId: '',
+      resolvedBy: 'latest',
+      reason: 'no_transcript',
+      transcriptPath: '',
+      timingPath: '',
+      paths,
+    };
+  }
+
+  return {
+    ok: true,
+    conversationId: latest.conversationId,
+    resolvedBy: 'latest',
+    transcriptPath: latest.transcriptPath,
+    timingPath: join(paths.telemetryDir, `${latest.conversationId}.jsonl`),
+    paths,
+  };
+}
+
+/**
+ * 获取指定对话（或最近活跃对话）的遥测快照。
+ */
+export function getTelemetrySnapshot({
+  conversationId = '',
+  modelConfigs = [],
+  generatorMetadata = null,
+  dataDir,
+  appDataDir,
+  now = Date.now(),
+} = {}) {
+  const resolved = resolveTargetConversation({ conversationId, dataDir, appDataDir });
+  if (!resolved.ok) {
+    return {
+      ok: false,
+      error: resolved.error,
       fetchedAt: now,
     };
   }
 
-  let targetConvId = rawConv;
-  let resolvedBy = 'active';
-  let transcriptPath = targetConvId
-    ? join(paths.brainDir, targetConvId, '.system_generated', 'logs', 'transcript.jsonl')
-    : '';
-  let timingPath = targetConvId ? join(paths.telemetryDir, `${targetConvId}.jsonl`) : '';
+  const { conversationId: targetConvId, resolvedBy, transcriptPath, timingPath } = resolved;
 
   if (!targetConvId) {
-    const latest = findLatestTranscript(paths.brainDir);
-    if (!latest) {
-      return {
-        ok: true,
-        empty: true,
-        conversationId: '',
-        resolvedBy: 'latest',
-        reason: 'no_transcript',
-        fetchedAt: now,
-      };
-    }
-    targetConvId = latest.conversationId;
-    transcriptPath = latest.transcriptPath;
-    timingPath = join(paths.telemetryDir, `${targetConvId}.jsonl`);
-    resolvedBy = 'latest';
-  } else if (!existsSync(transcriptPath) && !existsSync(timingPath)) {
+    return {
+      ok: true,
+      empty: true,
+      conversationId: '',
+      resolvedBy: 'latest',
+      reason: resolved.reason || 'no_transcript',
+      fetchedAt: now,
+    };
+  }
+
+  const hasLocalFiles = existsSync(transcriptPath) || existsSync(timingPath);
+  const hasOfficialMeta = Array.isArray(generatorMetadata) && generatorMetadata.length > 0;
+  if (!hasLocalFiles && !hasOfficialMeta) {
     return {
       ok: true,
       empty: true,
       conversationId: targetConvId,
-      resolvedBy: 'active',
+      resolvedBy,
       reason: 'waiting_first_turn',
       fetchedAt: now,
     };
   }
 
-  const transcriptParsed = readParsedCached(transcriptPath, parseTranscriptLines);
-  const timingParsed = readParsedCached(timingPath, parseTimingLines);
+  const transcriptParsed = existsSync(transcriptPath)
+    ? readParsedCached(transcriptPath, parseTranscriptLines)
+    : null;
+  const timingParsed = existsSync(timingPath)
+    ? readParsedCached(timingPath, parseTimingLines)
+    : null;
 
   const computed = computeTelemetry({
     transcriptParsed,
     timingParsed,
     modelConfigs,
+    generatorMetadata,
     now,
   });
 

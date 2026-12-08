@@ -10,7 +10,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
-import { getActivitySummary, getTelemetrySnapshot } from './telemetry.mjs';
+import { getActivitySummary, getTelemetrySnapshot, resolveTargetConversation } from './telemetry.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const COLAB_PROBE = join(__dirname, 'colab_probe.py');
@@ -75,10 +75,15 @@ function resolveColabPython() {
 const COLAB_EMAIL_TTL_MS = 30 * 60 * 1000;
 const MODEL_CONFIG_TTL_MS = 5 * 60 * 1000;
 const ACTIVITY_CACHE_TTL_MS = 10 * 1000;
+const GEN_META_CACHE_TTL_MS = 1800;
+const MAX_GEN_META_CACHE = 12;
+const GEN_META_FULL_REFRESH_EVERY = 15;
 
 const colabCache = { data: null, fetchedAt: 0 };
 const colabEmailCache = { email: '', fetchedAt: 0 };
 const activityCache = new Map(); // cacheKey ('__current__' | 'YYYY-MM') -> { data, fetchedAt }
+const genMetaCache = new Map(); // conversationId -> { entries, fetchedAt, pollsSinceFull, emptyStreak }
+const inflightGenMeta = new Map();
 let inflightColab = null;
 let cachedModelConfigs = [];
 let cachedModelConfigsAt = 0;
@@ -184,9 +189,10 @@ async function fetchColabStatus(force = false) {
 }
 
 async function callLsRpc(method, payload = {}, timeoutMs = 5000) {
-  const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS || 'localhost:5387';
+  const lsAddrRaw = String(process.env.ANTIGRAVITY_LS_ADDRESS || 'localhost:5387').trim();
+  const base = /^https?:\/\//i.test(lsAddrRaw) ? lsAddrRaw.replace(/\/+$/, '') : `http://${lsAddrRaw}`;
   const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
-  const url = `http://${lsAddr}/exa.language_server_pb.LanguageServerService/${method}`;
+  const url = `${base}/exa.language_server_pb.LanguageServerService/${method}`;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -236,6 +242,88 @@ async function ensureModelConfigs() {
   });
 
   return await inflightModelConfigs;
+}
+
+/**
+ * 增量拉取当前会话的 GetCascadeTrajectoryGeneratorMetadata，提取官方上下文容量与 tokenBreakdown。
+ * 任何 RPC 异常均静默降级返回已有缓存或 null，绝不阻塞 /api/telemetry。
+ */
+async function fetchGeneratorMetadata(conversationId) {
+  if (!conversationId) return null;
+
+  const now = Date.now();
+  const existing = genMetaCache.get(conversationId);
+  if (existing && now - existing.fetchedAt < GEN_META_CACHE_TTL_MS) {
+    genMetaCache.delete(conversationId);
+    genMetaCache.set(conversationId, existing);
+    return existing.entries;
+  }
+
+  if (inflightGenMeta.has(conversationId)) {
+    return await inflightGenMeta.get(conversationId);
+  }
+
+  const task = (async () => {
+    const state = existing || { entries: [], fetchedAt: 0, pollsSinceFull: 0, emptyStreak: 0 };
+    let full =
+      state.entries.length === 0 ||
+      state.pollsSinceFull >= GEN_META_FULL_REFRESH_EVERY ||
+      state.emptyStreak >= 2;
+    const offset = full ? 0 : Math.max(0, state.entries.length - 1);
+
+    try {
+      let res;
+      try {
+        res = await callLsRpc(
+          'GetCascadeTrajectoryGeneratorMetadata',
+          { cascade_id: conversationId, generator_metadata_offset: offset },
+          2500
+        );
+      } catch (err) {
+        if (!full) {
+          // /rewind 后增量 offset 可能失效，回退全量拉取重试一次
+          full = true;
+          res = await callLsRpc(
+            'GetCascadeTrajectoryGeneratorMetadata',
+            { cascade_id: conversationId, generator_metadata_offset: 0 },
+            2500
+          );
+        } else {
+          throw err;
+        }
+      }
+
+      const incoming = Array.isArray(res?.generatorMetadata) ? res.generatorMetadata : [];
+      if (full || state.entries.length === 0) {
+        state.entries = incoming;
+      } else if (incoming.length > 0) {
+        state.entries = state.entries.slice(0, offset).concat(incoming);
+      }
+
+      state.emptyStreak = incoming.length > 0 ? 0 : state.emptyStreak + 1;
+      state.pollsSinceFull = full ? 0 : state.pollsSinceFull + 1;
+      state.fetchedAt = Date.now();
+
+      if (genMetaCache.has(conversationId)) {
+        genMetaCache.delete(conversationId);
+      }
+      genMetaCache.set(conversationId, state);
+      while (genMetaCache.size > MAX_GEN_META_CACHE) {
+        const oldest = genMetaCache.keys().next().value;
+        if (oldest === undefined) break;
+        genMetaCache.delete(oldest);
+      }
+
+      return state.entries;
+    } catch {
+      return state.entries.length > 0 ? state.entries : null;
+    }
+  })().finally(() => {
+    inflightGenMeta.delete(conversationId);
+  });
+
+  inflightGenMeta.set(conversationId, task);
+  return await task;
 }
 
 const app = new SidecarApp();
@@ -372,8 +460,20 @@ app.api(
   async (data) => {
     try {
       const conversationId = typeof data?.conversationId === 'string' ? data.conversationId.trim() : '';
-      const modelConfigs = await ensureModelConfigs();
-      return getTelemetrySnapshot({ conversationId, modelConfigs });
+      const resolved = resolveTargetConversation({ conversationId });
+      if (!resolved.ok) {
+        return {
+          ok: false,
+          error: resolved.error,
+          fetchedAt: Date.now(),
+        };
+      }
+      const targetConvId = resolved.conversationId;
+      const [modelConfigs, generatorMetadata] = await Promise.all([
+        ensureModelConfigs(),
+        targetConvId ? fetchGeneratorMetadata(targetConvId) : Promise.resolve(null),
+      ]);
+      return getTelemetrySnapshot({ conversationId: targetConvId, modelConfigs, generatorMetadata });
     } catch (err) {
       return new Response(
         JSON.stringify({ ok: false, error: err?.message || '读取对话遥测失败' }),

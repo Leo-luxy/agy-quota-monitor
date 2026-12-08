@@ -31,7 +31,7 @@
 
 - **Real-Time Conversation Telemetry Card**: Automatically tracks the conversation you are currently viewing (2-second incremental sync via `mtime + size` LRU caching):
   - **Model & Hybrid Dispatch Detection**: Identifies both the user-selected primary model and the actual execution model in Plan/Execute or Orchestrator workflows, showing a hybrid badge and per-step breakdown.
-  - **Context Window Usage**: Computes active context occupancy (`input_tokens + cache_read_tokens + output_tokens`) against the model's context limit and alerts at ≥75% to suggest `/compact`.
+  - **Context Window Usage (Official Parity)**: Queries the local Language Server (`GetCascadeTrajectoryGeneratorMetadata`) for the active session's effective compaction ceiling (e.g., Antigravity's `512K` limit, decimal `1K = 1,000`) and measured `usage` excluding thinking tokens, matching the native indicator percentage. Gracefully falls back to `transcript.jsonl` + official effective window presets when LS metadata is unavailable, and expands to show the `Instructions and tools / Conversation / Free` breakdown with subcategory chips. Alerts at ≥75% to suggest `/compact`.
   - **Prefix Cache Hit Rate**: Displays per-step and session-cumulative `cache_read_tokens` hit ratios (gracefully indicating cold starts on turn 1).
   - **Millisecond End-to-End Token Speed (`t/s`)**: Uses lightweight, non-intrusive lifecycle timing hooks (`PreInvocation` / `PostInvocation` / `Stop` in `hooks.json`) that never block tools or inject system messages. Falls back to transcript timestamp estimation for older conversations.
 - **15-Day Token Chart & Monthly Activity Heatmap**: Expands to reveal cumulative token I/O ratio, cache savings, a 15-day stacked token bar + smooth spline trend chart, a GitHub-style monthly activity heatmap across all local conversations, and a scrollable step-by-step telemetry table.
@@ -69,7 +69,7 @@ Open **Customizations → Plugins** in Antigravity (or run `agy plugin enable qu
 ## Architecture & Privacy
 
 - **100% Local & Non-Intrusive**:
-  - Reads quota data exclusively from the local Antigravity Language Server (`ANTIGRAVITY_LS_ADDRESS`).
+  - Reads quota and active session context metadata exclusively from the local Antigravity Language Server (`ANTIGRAVITY_LS_ADDRESS`).
   - Reads conversation telemetry strictly from local `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl` and local hook timing files under `sidecar_data/`.
   - Hooks (`scripts/telemetry-hook.mjs`) always fail silently and return `{}` so they never interrupt or slow down agent execution.
 - **Email Privacy Masking**: Account email addresses are masked by default (`al***@example.com`) and can be toggled on click.
