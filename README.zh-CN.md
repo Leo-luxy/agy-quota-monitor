@@ -37,6 +37,7 @@
 - **15 天 Token 趋势图与本月开发活跃热力图**：展开“明细”后可查看会话输入/输出比、累计缓存节省、近 15 天每日 Token 消耗柱状+平滑曲线图、全本地跨对话的本月开发活跃热力图，以及逐轮步骤明细表。
 - **官方分组限额与模型明细**：直接对接本地 Antigravity Language Server（`RetrieveUserQuotaSummary` 与 `GetUserStatus`），呈现 Gemini / Claude & GPT / Argon 等分组的 5 小时与每周限额、颜色编码进度环、每秒实时倒计时及可合并思考档位的模型明细视图。
 - **Google Colab 云端算力卡片**（可选）：静默复用本机 `google-colab-cli` 凭据，实时显示 Compute Units 余额（`CU`）、当前计费耗速（`CU/h`）、预计可运行时长、活跃 GPU/TPU 实例（含一键复制停机命令）以及账号可用算力芯片配额（`T4`、`L4`、`A100`、`TPU`）。
+- **Google Flow 创作积分卡片**（可选）：纯本地只读同步 `flow-studio` 合规观察到的剩余积分、周期累计消耗、重置日与近期消费流水，不抓包、不读取浏览器 Cookie。
 
 ---
 

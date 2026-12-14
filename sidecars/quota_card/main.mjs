@@ -11,6 +11,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
 import { getActivitySummary, getTelemetrySnapshot, resolveTargetConversation } from './telemetry.mjs';
+import { readFlowCreditsSnapshot } from './flow_credits.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const COLAB_PROBE = join(__dirname, 'colab_probe.py');
@@ -452,6 +453,12 @@ app.api(
     const force = data?.force === '1' || data?.force === 'true' || data?.force === true;
     return await fetchColabStatus(force);
   },
+  'GET'
+);
+
+app.api(
+  '/api/flow',
+  async () => readFlowCreditsSnapshot(),
   'GET'
 );
 

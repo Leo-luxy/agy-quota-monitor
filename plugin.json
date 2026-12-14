@@ -1,8 +1,8 @@
 {
   "name": "quota-monitor",
   "displayName": "Quota Monitor",
-  "version": "1.2.0",
-  "description": "卡片式当前对话实时遥测与配额监控器：在右侧边栏直观展示上下文窗口占用百分比、前缀缓存命中率、端到端 Token 输出速度（毫秒级 Hook 测速）、各模型 5 小时/每周限额与倒计时，以及 Colab Compute Units 余额、耗速与 GPU/TPU 配额。",
+  "version": "1.3.0",
+  "description": "卡片式当前对话实时遥测与配额监控器：在右侧边栏直观展示上下文窗口占用百分比、前缀缓存命中率、端到端 Token 输出速度（毫秒级 Hook 测速）、各模型 5 小时/每周限额与倒计时，以及 Colab Compute Units 与 Google Flow 创作积分快照。",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Leo-luxy",

@@ -18,6 +18,10 @@
     colab: null,
     colabLoading: false,
     colabError: null,
+    flow: null,
+    flowLoading: false,
+    flowError: null,
+    flowExpanded: false,
     telemetry: null,
     telemetryLoading: false,
     telemetryError: null,
@@ -1034,6 +1038,241 @@
     sec.appendChild(card);
   }
 
+  function formatFlowSourceLabel(src) {
+    if (src === 'manual') return '手动校准';
+    if (src === 'estimated') return '本地估算';
+    return '内置浏览器同步';
+  }
+
+  function renderFlowCard() {
+    const sec = $('flow-section');
+    if (!sec) return;
+    sec.classList.toggle('hidden', STATE.view !== 'summary');
+    sec.innerHTML = '';
+
+    const flow = STATE.flow;
+    const isOk = Boolean(flow && flow.ok && flow.available);
+
+    const card = document.createElement('article');
+    card.className = 'group-card flow-card';
+
+    const header = document.createElement('div');
+    header.className = 'group-header';
+
+    const titleArea = document.createElement('div');
+    titleArea.className = 'group-title-area';
+
+    const iconBox = document.createElement('span');
+    iconBox.className = 'group-icon flow';
+    iconBox.innerHTML =
+      '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="2.2" y="3.2" width="11.6" height="9.6" rx="2.2" stroke="currentColor" stroke-width="1.35"/><path d="M6.4 5.8L10.6 8L6.4 10.2V5.8Z" fill="currentColor"/></svg>';
+    titleArea.appendChild(iconBox);
+
+    const textBox = document.createElement('div');
+    textBox.className = 'group-title-text';
+
+    const nameRow = document.createElement('div');
+    nameRow.className = 'group-name-row colab-name-row';
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'group-name';
+    nameEl.textContent = 'Google Flow 创作积分';
+    nameRow.appendChild(nameEl);
+
+    const statusPill = document.createElement('span');
+    if (STATE.flowLoading && !flow) {
+      statusPill.className = 'colab-status-pill is-idle';
+      statusPill.textContent = '读取中…';
+    } else if (isOk) {
+      statusPill.className = 'colab-status-pill is-idle';
+      statusPill.textContent = `● ${formatFlowSourceLabel(flow.source)}`;
+    } else {
+      statusPill.className = 'colab-status-pill is-error';
+      statusPill.textContent = '● 待同步';
+    }
+    nameRow.appendChild(statusPill);
+    textBox.appendChild(nameRow);
+
+    const descEl = document.createElement('div');
+    descEl.className = 'group-desc';
+    if (isOk) {
+      const parts = [];
+      if (flow.observedAt) parts.push(`记录于 ${formatSyncClock(flow.observedAt)}`);
+      if (flow.resetDate) parts.push(`重置日 ${flow.resetDate}`);
+      descEl.textContent = parts.join(' · ') || '本地合规快照（仅随官方浏览器操作更新）';
+    } else {
+      descEl.textContent = '纯本地读取 Flow Studio 快照，无后台抓包请求';
+    }
+    textBox.appendChild(descEl);
+
+    titleArea.appendChild(textBox);
+    header.appendChild(titleArea);
+    card.appendChild(header);
+
+    if (isOk) {
+      const rem = Number(flow.remaining || 0);
+      const total = typeof flow.total === 'number' && flow.total > 0 ? flow.total : null;
+      const frac = total ? Math.max(0, Math.min(1, rem / total)) : 1;
+      const tone = total ? (frac <= 0.15 ? 'danger' : frac <= 0.35 ? 'warn' : 'ok') : 'ok';
+
+      const list = document.createElement('div');
+      list.className = 'buckets-list';
+
+      const row = document.createElement('div');
+      row.className = 'bucket-row';
+
+      const left = document.createElement('div');
+      left.className = 'bucket-left';
+
+      const lblRow = document.createElement('div');
+      lblRow.className = 'bucket-label-row';
+      const badge = document.createElement('span');
+      badge.className = 'window-badge window-flow';
+      badge.textContent = 'Flow 积分';
+      const titleEl = document.createElement('span');
+      titleEl.className = 'bucket-title';
+      titleEl.textContent = total ? `剩余 ${rem} / ${total} 积分` : `当前剩余 ${rem} 积分`;
+      lblRow.appendChild(badge);
+      lblRow.appendChild(titleEl);
+      left.appendChild(lblRow);
+
+      const subRow = document.createElement('div');
+      subRow.className = 'bucket-countdown-row';
+      const subText = document.createElement('span');
+      subText.className = 'bucket-countdown';
+      const usedCycle = Number(flow.usedThisCycle || 0);
+      subText.textContent =
+        usedCycle > 0
+          ? `本周期已记录消耗 ${usedCycle} 积分`
+          : '在内置浏览器操作 flow.google 后自动更新';
+      subRow.appendChild(subText);
+      left.appendChild(subRow);
+
+      const barTrack = document.createElement('div');
+      barTrack.className = 'bucket-bar-track';
+      const barFill = document.createElement('div');
+      barFill.className = `bucket-bar-fill fill-${tone}`;
+      barFill.style.width = `${(frac * 100).toFixed(1)}%`;
+      barTrack.appendChild(barFill);
+      left.appendChild(barTrack);
+
+      const right = document.createElement('div');
+      right.className = 'bucket-right';
+
+      const pctBox = document.createElement('div');
+      pctBox.className = 'bucket-pct-box';
+      const pctEl = document.createElement('div');
+      pctEl.className = `bucket-pct tone-${tone}`;
+      pctEl.textContent = String(rem);
+      const subEl = document.createElement('div');
+      subEl.className = 'bucket-pct-sub';
+      subEl.textContent = total ? `${Math.round(frac * 100)}%` : 'Credits';
+      pctBox.appendChild(pctEl);
+      pctBox.appendChild(subEl);
+
+      right.appendChild(pctBox);
+      right.appendChild(createDonutSvg(frac, tone));
+
+      row.appendChild(left);
+      row.appendChild(right);
+      list.appendChild(row);
+      card.appendChild(list);
+
+      const entries = Array.isArray(flow.recentEntries) ? flow.recentEntries : [];
+      const footer = document.createElement('div');
+      footer.className = 'group-footer flow-footer';
+
+      const leftActs = document.createElement('div');
+      leftActs.className = 'flow-footer-left';
+      if (entries.length > 0) {
+        const togBtn = document.createElement('button');
+        togBtn.type = 'button';
+        togBtn.className = 'copy-cmd-btn';
+        togBtn.textContent = STATE.flowExpanded ? '收起消耗记录' : `最近消耗 (${entries.length})`;
+        togBtn.addEventListener('click', () => {
+          STATE.flowExpanded = !STATE.flowExpanded;
+          renderFlowCard();
+        });
+        leftActs.appendChild(togBtn);
+      } else {
+        const hint = document.createElement('span');
+        hint.className = 'colab-fallback-tip';
+        hint.textContent = '可通过 Flow Studio 看板随时校准余额';
+        leftActs.appendChild(hint);
+      }
+
+      const syncPromptBtn = document.createElement('button');
+      syncPromptBtn.type = 'button';
+      syncPromptBtn.className = 'copy-cmd-btn';
+      syncPromptBtn.textContent = '复制核对提示词';
+      syncPromptBtn.addEventListener('click', async () => {
+        const promptText = '请在内置浏览器打开 flow.google 查看我当前的剩余 Flow 积分，并调用 flow_record_credits 同步快照。';
+        const ok = await copyText(promptText);
+        syncPromptBtn.textContent = ok ? '已复制 ✓' : '复制失败';
+        setTimeout(() => {
+          syncPromptBtn.textContent = '复制核对提示词';
+        }, 1600);
+      });
+
+      footer.appendChild(leftActs);
+      footer.appendChild(syncPromptBtn);
+      card.appendChild(footer);
+
+      if (STATE.flowExpanded && entries.length > 0) {
+        const ledger = document.createElement('div');
+        ledger.className = 'flow-ledger';
+        for (const item of entries) {
+          const li = document.createElement('div');
+          li.className = 'flow-ledger-item';
+          const noteEl = document.createElement('span');
+          noteEl.textContent = item.note || '积分记录';
+          const rightEl = document.createElement('span');
+          rightEl.className = 'flow-ledger-meta';
+          const deltaText = typeof item.delta === 'number' && item.delta > 0 ? `-${item.delta} · ` : '';
+          rightEl.textContent = `${deltaText}余 ${item.remainingAfter ?? '--'} · ${formatSyncClock(item.at)}`;
+          li.appendChild(noteEl);
+          li.appendChild(rightEl);
+          ledger.appendChild(li);
+        }
+        card.appendChild(ledger);
+      }
+    } else {
+      const box = document.createElement('div');
+      box.className = 'colab-fallback-box';
+      const msg = document.createElement('div');
+      msg.className = 'colab-fallback-msg';
+      msg.textContent =
+        STATE.flowError ||
+        '尚未记录 Google Flow 积分。当 Agent 通过内置浏览器操作 flow.google，或在 Flow Studio 看板手动校准余额后，此处会自动显示。';
+      box.appendChild(msg);
+
+      const actRow = document.createElement('div');
+      actRow.className = 'colab-fallback-actions';
+      const tip = document.createElement('span');
+      tip.className = 'colab-fallback-tip';
+      tip.textContent = '绝对合规：不抓包、不读取浏览器 Cookie';
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'pill-btn';
+      copyBtn.textContent = '复制核对提示词';
+      copyBtn.addEventListener('click', async () => {
+        const ok = await copyText(
+          '请在内置浏览器打开 flow.google 查看当前剩余 Flow 积分，并调用 flow_record_credits 同步快照。'
+        );
+        copyBtn.textContent = ok ? '已复制 ✓' : '复制失败';
+        setTimeout(() => {
+          copyBtn.textContent = '复制核对提示词';
+        }, 1600);
+      });
+      actRow.appendChild(tip);
+      actRow.appendChild(copyBtn);
+      box.appendChild(actRow);
+      card.appendChild(box);
+    }
+
+    sec.appendChild(card);
+  }
+
   // ---------- 顶部当前对话实时遥测卡 ----------
   function buildMonotoneSplinePath(pts) {
     const n = pts.length;
@@ -1910,6 +2149,7 @@
     $('btn-view-models').classList.toggle('active', !isSummary);
     $('summary-view').classList.toggle('hidden', !isSummary);
     $('colab-section')?.classList.toggle('hidden', !isSummary);
+    $('flow-section')?.classList.toggle('hidden', !isSummary);
     $('models-view').classList.toggle('hidden', isSummary);
     return isSummary;
   }
@@ -1918,6 +2158,7 @@
     const isSummary = syncViewVisibility();
     const data = STATE.data;
     renderColabCard();
+    renderFlowCard();
     if (!data) return;
 
     const acc = data.account || {};
@@ -2031,6 +2272,23 @@
     }
   }
 
+  async function refreshFlow() {
+    if (STATE.flowLoading) return;
+    STATE.flowLoading = true;
+    try {
+      const res = await apiFetch('/api/flow', { method: 'GET' });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+      STATE.flow = json;
+      STATE.flowError = json.ok ? null : json.error || '读取 Flow 快照失败';
+    } catch (err) {
+      STATE.flowError = err.message;
+    } finally {
+      STATE.flowLoading = false;
+      renderFlowCard();
+    }
+  }
+
   async function refreshTelemetry(manual = false) {
     const convId = getCurrentConvId();
     const convChanged = convId !== STATE.telemetryConvId;
@@ -2108,6 +2366,7 @@
     if (STATE.telemetryExpanded) refreshActivity(manual);
     refreshQuota(manual);
     refreshColab(manual);
+    refreshFlow();
   }
 
   // ---------- 事件绑定 ----------

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>剩余额度 · Quota Monitor</title>
   <script src="/preload.js"></script>
-  <link rel="stylesheet" href="/styles.css?v=20261127_01">
+  <link rel="stylesheet" href="/styles.css?v=20261214_01">
 </head>
 <body>
   <div class="container">
@@ -60,6 +60,9 @@
     <!-- Google Colab 云端算力卡片（与限额概览同屏显示，独立异步加载） -->
     <section id="colab-section" class="colab-section" aria-label="Google Colab 云端算力"></section>
 
+    <!-- Google Flow 创作积分卡片（纯本地只读 Flow Studio 快照，独立异步加载） -->
+    <section id="flow-section" class="flow-section" aria-label="Google Flow 创作积分"></section>
+
     <!-- 视图二：详细模型列表 -->
     <section id="models-view" class="models-view hidden" aria-label="模型额度明细">
       <div class="models-toolbar">
@@ -74,6 +77,6 @@
     </section>
   </div>
 
-  <script src="/app.js?v=20261127_01"></script>
+  <script src="/app.js?v=20261214_01"></script>
 </body>
 </html>
