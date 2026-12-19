@@ -55,6 +55,8 @@ const SPECIAL_TOKENS = {
   neon: 'Neon',
   hydrogen: 'Hydrogen',
   carbon: 'Carbon',
+  helium: 'Helium',
+  krypton: 'Krypton',
   worker: 'Worker',
   claude: 'Claude',
   gemini: 'Gemini',
@@ -505,6 +507,9 @@ export function extractOfficialContextSnapshot(generatorMetadata = []) {
 
 const INTERNAL_SLUG_LABELS = [
   [/^gemini-pro-orchestrator-neon$/i, 'Orchestrator (Neon)'],
+  [/^gemini-pro-orchestrator-carbon$/i, 'Orchestrator (Carbon)'],
+  [/^gemini-pro-orchestrator-helium$/i, 'Orchestrator (Helium)'],
+  [/^gemini-pro-orchestrator-hydrogen$/i, 'Orchestrator (Hydrogen)'],
   [/^gemini-pro-orchestrator-argon$/i, 'Orchestrator (Argon)'],
   [/^gemini-pro-orchestrator-g1-pro$/i, 'Orchestrator (G1 Pro)'],
   [/^gemini-pro-orchestrator$/i, 'Orchestrator'],
@@ -1278,6 +1283,7 @@ function resolveTargetMonth(monthParam, nowYear, nowMonth) {
 
 function toLocalDateKey(msOrDate) {
   const d = msOrDate instanceof Date ? msOrDate : new Date(msOrDate);
+  if (!Number.isFinite(d.getTime())) return '';
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
@@ -1646,7 +1652,9 @@ export function getActivitySummary({
   month = '',
 } = {}) {
   const paths = resolveAppPaths({ dataDir, appDataDir });
-  const nowDate = new Date(now);
+  const rawNowDate = new Date(now);
+  const nowDate = Number.isFinite(rawNowDate.getTime()) ? rawNowDate : new Date();
+  const safeNow = nowDate.getTime();
   const nowYear = nowDate.getFullYear();
   const nowMonth = nowDate.getMonth() + 1;
   const todayDay = nowDate.getDate();
@@ -1712,7 +1720,7 @@ export function getActivitySummary({
           source: 'transcript',
           mtimeMs: st.mtimeMs,
           size: st.size,
-          updatedAt: now,
+          updatedAt: safeNow,
           byDate,
         };
         dirty = true;
@@ -1791,7 +1799,7 @@ export function getActivitySummary({
           source: 'snapshot',
           mtimeMs: st.mtimeMs,
           size: st.size,
-          updatedAt: now,
+          updatedAt: safeNow,
           byDate,
         };
         dirty = true;
@@ -1843,7 +1851,7 @@ export function getActivitySummary({
             source: existing.source,
             mtimeMs: existing.mtimeMs,
             size: existing.size,
-            updatedAt: now,
+            updatedAt: safeNow,
             byDate: merged,
           };
           dirty = true;
@@ -1862,7 +1870,7 @@ export function getActivitySummary({
           source: 'hook',
           mtimeMs: st.mtimeMs,
           size: st.size,
-          updatedAt: now,
+          updatedAt: safeNow,
           byDate,
         };
         dirty = true;
@@ -1871,7 +1879,7 @@ export function getActivitySummary({
   }
 
   if (dirty) {
-    ledger.updatedAt = now;
+    ledger.updatedAt = safeNow;
     saveActivityLedger(paths.activityLedgerPath, ledger);
   }
 
@@ -1996,6 +2004,6 @@ export function getActivitySummary({
       levelThresholds: [...HEATMAP_LEVEL_THRESHOLDS],
       days,
     },
-    fetchedAt: now,
+    fetchedAt: safeNow,
   };
 }

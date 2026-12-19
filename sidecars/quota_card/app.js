@@ -315,17 +315,17 @@
   }
 
   function translateOfficialSummaryDesc(raw) {
-    const colabNote =
-      ' 此外，「Google Colab 云端算力」卡片实时同步当前绑定账号的 Compute Units 余额、计费速率（CU/h）、云端活跃运行时实例与可用 GPU/TPU 配额；面板顶部的「当前对话遥测」大卡片实时展示上下文窗口占用、前缀缓存命中率与端到端 Token 生成速度，并自动识别混合模型调度状态。';
+    const extNote =
+      ' 此外，「当前对话遥测」大卡片对齐官方 512K 生效窗口，支持三段式官方上下文构成拆解（指令与工具 / 对话历史 / 可用空间，不含思考过程 Token），并实时追踪前缀缓存命中率、端到端 Token 输出速度与混合模型调度状态；「Google Colab 云端算力」实时同步绑定账号的 Compute Units 余额、计费速率（CU/h）、活跃运行时实例与 GPU/TPU 配额；「Google Flow 创作积分」采用纯本地只读合规快照卡展示 Flow Studio 记录的积分余额与最近消耗（不抓包、不读取浏览器 Cookie）。';
     if (!raw) {
       return (
         '每个模型组内共享「每周限额」与「5 小时限额」，按 Token 成本比例消耗。5 小时限额用于平滑全局峰值负载，每周限额则直接对应您的个人订阅等级。' +
-        colabNote
+        extNote
       );
     }
     return (
       '在每个模型分组内，各模型共享一套「每周限额（Weekly Limit）」和「5 小时限额（Five Hour Limit）」，额度按实际 Token 成本比例消耗（短任务或轻量模型消耗更慢）。其中：5 小时限额用于平滑全局并发负载，每周限额直接绑定您的个人订阅等级。' +
-      colabNote
+      extNote
     );
   }
 
@@ -2218,6 +2218,25 @@
   }
 
   // ---------- 数据请求 ----------
+  /** 安全请求并解析 JSON，避免异常纯文本/HTML 响应引发裸 SyntaxError */
+  async function fetchJsonSafe(url, options = { method: 'GET' }) {
+    const res = await apiFetch(url, options);
+    const rawText = await res.text();
+    let json = null;
+    if (rawText) {
+      try {
+        json = JSON.parse(rawText);
+      } catch {
+        const snippet = rawText.replace(/\s+/g, ' ').trim().slice(0, 120);
+        const hint = snippet ? `：${snippet}` : '';
+        throw new Error(
+          res.ok ? `服务端返回了非 JSON 响应${hint}` : `HTTP ${res.status}（非 JSON 响应${hint}）`
+        );
+      }
+    }
+    return { res, json: json && typeof json === 'object' ? json : {} };
+  }
+
   function syncRefreshSpinner() {
     $('btn-refresh').classList.toggle('spinning', STATE.loading || STATE.colabLoading);
   }
@@ -2228,8 +2247,7 @@
     if (manual) syncRefreshSpinner();
 
     try {
-      const res = await apiFetch('/api/quota', { method: 'GET' });
-      const json = await res.json();
+      const { res, json } = await fetchJsonSafe('/api/quota', { method: 'GET' });
       if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
       STATE.data = json;
       $('error-box').classList.add('hidden');
@@ -2255,8 +2273,7 @@
 
     try {
       const url = force ? '/api/colab?force=1' : '/api/colab';
-      const res = await apiFetch(url, { method: 'GET' });
-      const json = await res.json();
+      const { res, json } = await fetchJsonSafe(url, { method: 'GET' });
       if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
       STATE.colab = json;
       STATE.colabError = json.ok ? null : json.error || 'Colab 同步失败';
@@ -2276,8 +2293,7 @@
     if (STATE.flowLoading) return;
     STATE.flowLoading = true;
     try {
-      const res = await apiFetch('/api/flow', { method: 'GET' });
-      const json = await res.json();
+      const { res, json } = await fetchJsonSafe('/api/flow', { method: 'GET' });
       if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
       STATE.flow = json;
       STATE.flowError = json.ok ? null : json.error || '读取 Flow 快照失败';
@@ -2303,8 +2319,7 @@
 
     try {
       const qs = convId ? `?conversationId=${encodeURIComponent(convId)}` : '';
-      const res = await apiFetch(`/api/telemetry${qs}`, { method: 'GET' });
-      const json = await res.json();
+      const { res, json } = await fetchJsonSafe(`/api/telemetry${qs}`, { method: 'GET' });
       if (!res.ok || json.ok === false) {
         throw new Error(json.error || `HTTP ${res.status}`);
       }
@@ -2341,8 +2356,7 @@
       if (STATE.selectedHeatmapMonth) params.set('month', STATE.selectedHeatmapMonth);
       const qs = params.toString();
       const url = qs ? `/api/telemetry/activity?${qs}` : '/api/telemetry/activity';
-      const res = await apiFetch(url, { method: 'GET' });
-      const json = await res.json();
+      const { res, json } = await fetchJsonSafe(url, { method: 'GET' });
       if (reqSeq !== STATE.activityReqSeq) return;
       if (!res.ok || json.ok === false) {
         throw new Error(json.error || `HTTP ${res.status}`);

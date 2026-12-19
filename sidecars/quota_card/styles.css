@@ -17,12 +17,12 @@
 }
 
 :root[data-theme="dark"] {
-  --bg: var(--background, #12141a);
+  --bg: var(--background, #111318);
   --fg: var(--foreground, #f1f5f9);
-  --card: var(--card, #1a1d24);
-  --muted-bg: var(--muted, #232731);
+  --card: var(--card, #191c23);
+  --muted-bg: var(--muted, #222631);
   --muted-fg: var(--muted-foreground, #94a3b8);
-  --border-col: color-mix(in srgb, var(--foreground, #f1f5f9) 22%, var(--background, #12141a));
+  --border-col: color-mix(in srgb, var(--foreground, #f1f5f9) 22%, var(--background, #111318));
   --ok: #22c55e;
   --warn: #f59e0b;
   --danger: #f87171;
@@ -32,6 +32,32 @@
 
 * {
   box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--muted-fg) 42%, transparent) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--muted-fg) 42%, transparent);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+button:focus-visible,
+[role="button"]:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent-col) 78%, transparent);
+  outline-offset: 2px;
 }
 
 html,
@@ -1704,8 +1730,8 @@ body {
 }
 
 .telemetry-table-wrap::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
 }
 
 .telemetry-table-wrap::-webkit-scrollbar-thumb {
@@ -1819,4 +1845,23 @@ body {
   color: var(--muted-fg);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse-dot,
+  .telemetry-dot.is-generating,
+  .icon-btn.spinning svg {
+    animation: none !important;
+  }
+
+  .bucket-bar-fill,
+  .donut-fill,
+  .telemetry-bar-seg,
+  .telemetry-bar-fill,
+  .ctx-bd-seg,
+  .hm-nav-btn,
+  .hm-month-btn,
+  .hm-cell {
+    transition: none !important;
+  }
 }
